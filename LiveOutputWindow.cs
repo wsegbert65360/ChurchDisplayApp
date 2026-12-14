@@ -34,7 +34,26 @@ public class LiveOutputWindow : Window, IDisposable
     private int _snapshotSlot;
     private readonly object _playerLock = new();
     private int _mediaVersion;
+    // Which video playback VLC events belong to. See PlaybackSessionGate for why a version check is not enough.
+    private readonly Services.PlaybackSessionGate _vlcSessions = new();
     public bool IsDisposed { get; private set; }
+
+    /// <summary>
+    /// True when an image or video is visible in the output; false when it is black (blanked, stopped, or still
+    /// loading). Independent of whether the window itself is shown.
+    /// </summary>
+    public bool IsShowingContent =>
+        (_imageDisplay.Visibility == Visibility.Visible && _imageDisplay.Source != null)
+        || _videoView.Visibility == Visibility.Visible;
+
+    /// <summary>
+    /// Changes whenever the output's content changes (new media, stop, blank). Lets a caller that awaited
+    /// something tell whether what it captured is still current. Read on the UI thread.
+    /// </summary>
+    public int ContentVersion => _mediaVersion;
+
+    /// <summary>Id of the current VLC playback session, or null when no video session is active.</summary>
+    public long? PlaybackSessionId => _vlcSessions.Current?.Id;
 
     /// <summary>Occurs when a media file finishes playing.</summary>
     public event EventHandler? MediaEnded;
@@ -42,20 +61,26 @@ public class LiveOutputWindow : Window, IDisposable
     /// <summary>Occurs when VLC encounters a media playback error.</summary>
     public event EventHandler? MediaError;
 
+    /// <summary>Occurs when the operator closed the output window directly (it is hidden, not closed).</summary>
+    public event EventHandler? HiddenByUser;
+
     /// <summary>
     /// Gets the current display content as a BitmapSource (for images) or video snapshot (for videos).
     /// Non-blocking async version for use from the UI thread.
     /// </summary>
     public async Task<BitmapSource?> GetCurrentSnapshotAsync()
     {
+        // Visibility (not IsVisible) so the operator can still preview media while the projector window is
+        // hidden or disconnected. A blanked output collapses both, so the preview goes black with it.
+
         // If displaying an image, return the image source (no I/O needed)
-        if (_imageDisplay.IsVisible && _imageDisplay.Source is BitmapSource bitmapSource)
+        if (_imageDisplay.Visibility == Visibility.Visible && _imageDisplay.Source is BitmapSource bitmapSource)
         {
             return bitmapSource;
         }
 
         // If playing video, get a VLC snapshot asynchronously
-        if (_videoView.IsVisible)
+        if (_videoView.Visibility == Visibility.Visible)
         {
             return await GetVideoSnapshotAsync();
         }
@@ -275,6 +300,7 @@ public class LiveOutputWindow : Window, IDisposable
             {
                 e.Cancel = true;
                 Hide();  // Hide instead of close — operator can bring it back via Toggle Display
+                HiddenByUser?.Invoke(this, EventArgs.Empty);
                 return;
             }
             Dispose();
@@ -285,6 +311,7 @@ public class LiveOutputWindow : Window, IDisposable
     {
         if (IsDisposed) return;
         IsDisposed = true;
+        _vlcSessions.End(); // any VLC event still in flight now belongs to nothing
 
         _timer.Stop();
         _timer.Tick -= Timer_Tick;
@@ -315,10 +342,26 @@ public class LiveOutputWindow : Window, IDisposable
         GC.SuppressFinalize(this);
     }
 
+    // VLC raises these on its own thread. Each captures the session current at that moment and posts (never
+    // blocks) to the UI thread, so a callback can never deadlock with a Stop() running on the UI thread.
+
     private void MediaPlayer_EndReached(object? sender, EventArgs e)
     {
+        var session = _vlcSessions.Current;
+        if (session == null)
+        {
+            Serilog.Log.Debug("Ignored EndReached from media that was being stopped");
+            return;
+        }
+
         Dispatcher.BeginInvoke(() =>
         {
+            if (IsDisposed || !_vlcSessions.IsCurrent(session))
+            {
+                Serilog.Log.Debug("Ignored stale EndReached ({Session})", session);
+                return;
+            }
+            _vlcSessions.End();
             _isPlaying = false;
             _progressBar.Visibility = Visibility.Collapsed;
             _timer.Stop();
@@ -328,27 +371,54 @@ public class LiveOutputWindow : Window, IDisposable
 
     private void MediaPlayer_Playing(object? sender, EventArgs e)
     {
+        var session = _vlcSessions.Current;
+        if (session == null)
+            return;
+
+        // VLC sometimes resets the volume as playback starts; apply it again shortly after, but only while this
+        // is still the same playback, so a late update can never change the next item's volume.
         Task.Run(async () =>
         {
             try
             {
-                if (!IsDisposed && _mediaPlayer != null && _mediaPlayer.NativeReference != IntPtr.Zero)
-                    _mediaPlayer.Volume = _targetVolume;
-
+                ApplyTargetVolumeIfCurrent(session);
                 await Task.Delay(150);
-                if (!IsDisposed && _mediaPlayer != null && _mediaPlayer.NativeReference != IntPtr.Zero)
-                    _mediaPlayer.Volume = _targetVolume;
+                ApplyTargetVolumeIfCurrent(session);
             }
             catch (ObjectDisposedException) { }
             catch (Exception ex) { Serilog.Log.Debug(ex, "Delayed volume set failed"); }
         });
     }
 
+    private void ApplyTargetVolumeIfCurrent(Services.PlaybackSessionGate.Session session)
+    {
+        lock (_playerLock)
+        {
+            if (!IsDisposed && _vlcSessions.IsCurrent(session)
+                && _mediaPlayer != null && _mediaPlayer.NativeReference != IntPtr.Zero)
+                _mediaPlayer.Volume = _targetVolume;
+        }
+    }
+
     private void MediaPlayer_EncounteredError(object? sender, EventArgs e)
     {
+        var session = _vlcSessions.Current;
+        if (session == null)
+        {
+            Serilog.Log.Warning("Ignored a VLC error from media that was being stopped");
+            return;
+        }
+
         Serilog.Log.Error("MediaPlayer encountered an error playback of {Path}", _currentMediaPath);
         Dispatcher.BeginInvoke(() =>
         {
+            // An error from earlier media must not stop what the operator has selected since.
+            if (IsDisposed || !_vlcSessions.IsCurrent(session))
+            {
+                Serilog.Log.Warning("Ignored stale VLC error ({Session})", session);
+                return;
+            }
+            _vlcSessions.End();
             _isPlaying = false;
             _timer.Stop();
             _progressBar.Visibility = Visibility.Collapsed;
@@ -407,7 +477,9 @@ public class LiveOutputWindow : Window, IDisposable
     {
         try
         {
-            // Ensure any currently playing video/audio is stopped
+            // Ensure any currently playing video/audio is stopped. Ending the session first means the old
+            // video's EndReached cannot arrive afterwards and clear this image.
+            _vlcSessions.End();
             if (_mediaPlayer != null && _mediaPlayer.NativeReference != IntPtr.Zero)
             {
                 _mediaPlayer.Stop();
@@ -500,10 +572,33 @@ public class LiveOutputWindow : Window, IDisposable
         _progressBar.Visibility = Visibility.Visible;
         _progressBar.Value = 0;
 
-        try { _mediaPlayer.Stop(); } catch { }
+        // End the old session first: EndReached/error events VLC raises while the old media stops are ignored.
+        _vlcSessions.End();
+        try { _mediaPlayer.Stop(); } catch (Exception ex) { Serilog.Log.Debug(ex, "Stopping previous media failed"); }
         _currentMedia?.Dispose();
         _currentMedia = new Media(_libVLC, videoPath, FromType.FromPath);
-        _mediaPlayer.Play(_currentMedia);
+
+        // The old media has fully stopped (Stop is synchronous), so events from here on belong to the new one.
+        var session = _vlcSessions.Begin();
+        bool started;
+        try
+        {
+            started = _mediaPlayer.Play(_currentMedia);
+        }
+        catch (Exception ex)
+        {
+            Serilog.Log.Error(ex, "VLC threw starting {Path}", videoPath);
+            started = false;
+        }
+
+        if (!started)
+        {
+            if (_vlcSessions.IsCurrent(session))
+                _vlcSessions.End();
+            Serilog.Log.Error("VLC refused to start {Path}", videoPath);
+            return false; // ShowMedia clears the window and reports the failure
+        }
+
         _isPlaying = true;
         _timer.Start();
         return true;
@@ -526,8 +621,17 @@ public class LiveOutputWindow : Window, IDisposable
         var mp = _mediaPlayer;
         if (mp != null && mp.NativeReference != IntPtr.Zero)
         {
+            // Resuming after a pause or blank continues the same session; after an end it needs a new one.
+            if (_vlcSessions.Current == null)
+                _vlcSessions.Begin();
+
+            if (!mp.Play())
+            {
+                Serilog.Log.Warning("VLC refused to resume {Path}", _currentMediaPath);
+                return false;
+            }
+
             RestoreVisibility();
-            mp.Play();
             _isPlaying = true;
             _timer.Start();
             return true;
@@ -543,6 +647,7 @@ public class LiveOutputWindow : Window, IDisposable
     {
         // Capture reference to avoid race conditions
         var mp = _mediaPlayer;
+        _vlcSessions.End(); // events raised while stopping must not reach the ViewModel later
         if (mp != null && mp.NativeReference != IntPtr.Zero)
         {
             mp.Stop();

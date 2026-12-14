@@ -17,7 +17,7 @@ using LibVLCSharp.Shared;
 namespace ChurchDisplayApp;
 
 
-public partial class MainWindow : Window, IDisplayController
+public partial class MainWindow : Window, IDisplayController, IDisplayRecoveryHost
 {
     private readonly AppSettings _settings;
     private readonly LivePreviewController _livePreview;
@@ -31,6 +31,23 @@ public partial class MainWindow : Window, IDisplayController
     public PlaylistManager PlaylistManager => _playlistManager;
     public MainViewModel? ViewModel { get; private set; }
     private readonly MonitorService _monitorService = new();
+
+    // Projector output state. _outputWanted is the operator's intent (SHOW / HIDE DISPLAY); the window may
+    // still be hidden while the projector is disconnected. Only one placement runs at a time.
+    private DisplayRecoveryService? _displayRecovery;
+    private bool _outputWanted = true;
+    private bool _singleScreenTestMode;       // operator opted in, this session only
+    private bool _singleScreenOutputActive;   // output currently shown as a small test window on this screen
+    private readonly SemaphoreSlim _placementLock = new(1, 1);
+    private string? _lastProjectorMessage;
+
+    // Shared projector status (Phase 5): read by the indicator, the preview and the display-sleep guard.
+    private readonly ProjectorDisplayState _displayState = new();
+    private ProjectorLink _projectorLink = ProjectorLink.Unknown;
+    private int? _projectorWidth, _projectorHeight;
+    private DispatcherTimer? _projectorStatusTimer;
+    private DisplayPowerService? _displayPower;
+    private bool _resetInProgress;
     private System.Windows.Threading.DispatcherTimer? _progressUpdateTimer;
     private AmenResolveService? _amenResolveService;
     private PlaylistDragDropManager? _playlistDragDropManager;
@@ -108,8 +125,17 @@ public partial class MainWindow : Window, IDisplayController
         _playlistDragDropManager = new PlaylistDragDropManager(PlaylistListBox, _playlistManager, () => { });
 
         // Live preview (safe before VLC is ready — it shows "Loading..." until the live window exists)
-        _livePreview = new LivePreviewController(() => _liveWindow, PreviewImage, PreviewLabel);
+        _livePreview = new LivePreviewController(() => _liveWindow, PreviewImage, PreviewLabel, _displayState);
         _livePreview.Start();
+
+        // Projector status indicator and display-sleep guard (Phases 5–6). The timer catches changes that have
+        // no event of their own, such as blanking from the phone remote.
+        _displayPower = new DisplayPowerService();
+        _displayState.Changed += (s, e) => ApplyProjectorStatusToUi();
+        _projectorStatusTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(500) };
+        _projectorStatusTimer.Tick += (s, e) => RefreshProjectorStatus();
+        _projectorStatusTimer.Start();
+        ApplyProjectorStatusToUi();
 
         // PHASE 2: Start VLC initialization on a background thread.
         // Store the task and CTS so we can cancel it during shutdown.
@@ -239,28 +265,21 @@ public partial class MainWindow : Window, IDisplayController
                     ViewModel.StopCommand.Execute(null);
                 };
 
+                _liveWindow.StateChanged += LiveWindow_StateChanged;
+                _liveWindow.HiddenByUser += LiveWindow_HiddenByUser;
+
                 // Restore sidebar width
                 ApplySavedSidebarWidth();
 
-                // Detect monitors and show live output window
-                var monitors = _monitorService.GetMonitors();
-                if (monitors.Count >= 2)
-                {
-                    var liveMonitor = _monitorService.SelectDisplayMonitor(monitors, _settings);
-                    if (liveMonitor != null)
-                    {
-                        _liveWindow.WindowStartupLocation = WindowStartupLocation.CenterScreen;
-                        _liveWindow.Show();
-                        _monitorService.PositionWindowOnMonitor(_liveWindow, liveMonitor);
-                        _liveWindow.Topmost = true;
-                    }
-                }
-                else
-                {
-                    _liveWindow.WindowStartupLocation = WindowStartupLocation.CenterScreen;
-                    _liveWindow.Show();
-                }
+                // Projector output: shown only after it is verified to be on the projector, never over these
+                // controls. With one screen it stays hidden until a projector appears.
                 _liveWindow.ShowBlank();
+                _outputWanted = true;
+                _ = ApplyProjectorOutputSafeAsync("startup", MonitorAsk.IfNeeded, forceStatus: false);
+
+                // Watch for the projector being unplugged, powered on later, or changing resolution.
+                _displayRecovery?.Dispose();
+                _displayRecovery = new DisplayRecoveryService(this, work => Dispatcher.InvokeAsync(work).Task.Unwrap());
 
                 // Start progress update timer
                 _progressUpdateTimer = new System.Windows.Threading.DispatcherTimer
@@ -368,6 +387,8 @@ public partial class MainWindow : Window, IDisplayController
         // or leave a stale black window on the projector.
         _progressUpdateTimer?.Stop();
         _progressUpdateTimer = null;
+        _displayRecovery?.Dispose();
+        _displayRecovery = null;
         if (_liveWindow != null)
         {
             _liveWindow.Dispose();
@@ -498,6 +519,11 @@ public partial class MainWindow : Window, IDisplayController
             // 2. Stop background services
             _livePreview.Stop();
             _progressUpdateTimer?.Stop();
+            _displayRecovery?.Dispose(); // unsubscribes from system display/power events and cancels pending recovery
+            _displayRecovery = null;
+            _projectorStatusTimer?.Stop();
+            _displayPower?.Dispose();    // releases the keep-awake request so normal power management resumes
+            _displayPower = null;
 
             // 3. Cancel Amen Resolve if running
             if (_amenTask != null)
@@ -601,7 +627,7 @@ public partial class MainWindow : Window, IDisplayController
         }
     }
 
-    private void ToggleDisplay_Click(object sender, RoutedEventArgs e)
+    private async void ToggleDisplay_Click(object sender, RoutedEventArgs e)
     {
         if (EnsureVlcReady() == null) return;
 
@@ -611,75 +637,94 @@ public partial class MainWindow : Window, IDisplayController
         if (_liveWindow == null || _liveWindow.IsDisposed)
         {
             Log.Information("LiveOutputWindow is null or disposed, recreating it");
-            RecreateLiveOutputWindow();
+            _outputWanted = true;
+            await RecreateLiveOutputWindowAsync();
             return;
         }
 
         if (_liveWindow.IsVisible)
         {
-            _liveWindow.Hide();
+            // Hidden on purpose: stays hidden through disconnects and reconnects until shown again.
+            _outputWanted = false;
+            _displayRecovery?.CancelPending();
+            HideOutputSafely();
+            ReportProjector("Projector output hidden. It stays hidden until you show it again.", isError: false, force: true);
         }
         else
         {
-            PositionDisplayWindow();
-            _liveWindow.Show();
-            _liveWindow.WindowState = WindowState.Maximized;
-            _liveWindow.Topmost = true;
+            // Also the operator's way to retry when the output is hidden because the projector was missing.
+            _outputWanted = true;
+            _displayRecovery?.CancelPending();
+            await ApplyProjectorOutputSafeAsync("show display", MonitorAsk.IfNeeded, forceStatus: true);
         }
     }
 
     /// <summary>Right-click menu on the Display button: let the operator pick the projector monitor again.</summary>
-    private void ChooseDisplayMonitor_Click(object sender, RoutedEventArgs e)
+    private async void ChooseDisplayMonitor_Click(object sender, RoutedEventArgs e)
     {
         if (EnsureVlcReady() == null) return;
 
         var monitors = _monitorService.GetMonitors();
-        if (monitors.Count < 2)
+        var operatorMonitor = _monitorService.GetMonitorForWindow(this, monitors);
+        if (DisplaySelection.EligibleMonitors(monitors, operatorMonitor).Count == 0)
         {
-            ShowStatus("Only one monitor is connected, so there is nothing to choose.", isError: true);
+            ShowStatus("Only one screen is connected, so there is nothing to choose.", isError: true);
             return;
         }
+
+        _outputWanted = true;
+        _displayRecovery?.CancelPending();
 
         if (_liveWindow == null || _liveWindow.IsDisposed)
         {
-            RecreateLiveOutputWindow(forceAskMonitor: true);
+            await RecreateLiveOutputWindowAsync(MonitorAsk.Always);
             return;
         }
 
-        PositionDisplayWindow(forceAskMonitor: true);
-        if (!_liveWindow.IsVisible)
-            _liveWindow.Show();
-        _liveWindow.WindowState = WindowState.Maximized;
-        _liveWindow.Topmost = true;
+        await ApplyProjectorOutputSafeAsync("choose monitor", MonitorAsk.Always, forceStatus: true);
     }
 
-    private void PositionDisplayWindow(bool forceAskMonitor = false)
+    /// <summary>
+    /// Right-click menu on the Display button: with only one screen, show the output in a small window on
+    /// this screen for testing. Off at every start, so it can never be left on by accident for a service.
+    /// </summary>
+    private async void SingleScreenTest_Click(object sender, RoutedEventArgs e)
     {
-        if (_liveWindow == null) return;
+        if (EnsureVlcReady() == null) return;
 
-        var monitors = _monitorService.GetMonitors();
-        if (monitors.Count >= 2)
+        _singleScreenTestMode = (sender as MenuItem)?.IsChecked ?? !_singleScreenTestMode;
+        Log.Information("Single-screen test mode {State}", _singleScreenTestMode ? "on" : "off");
+
+        if (_singleScreenTestMode)
+            _outputWanted = true;
+
+        if (_liveWindow == null || _liveWindow.IsDisposed)
         {
-            var liveMonitor = _monitorService.SelectDisplayMonitor(monitors, _settings, forceAskMonitor);
-            if (liveMonitor != null)
-            {
-                _liveWindow.WindowStartupLocation = WindowStartupLocation.Manual;
-                _monitorService.PositionWindowOnMonitor(_liveWindow, liveMonitor);
-                _liveWindow.Topmost = true;
-                return;
-            }
+            await RecreateLiveOutputWindowAsync();
+            return;
         }
-        
-        _liveWindow.WindowStartupLocation = WindowStartupLocation.CenterScreen;
+
+        if (!_singleScreenTestMode && _singleScreenOutputActive)
+            HideOutputSafely();
+
+        await ApplyProjectorOutputSafeAsync("single-screen test toggled", MonitorAsk.Never, forceStatus: true);
     }
 
-    private void RecreateLiveOutputWindow(bool forceAskMonitor = false)
+    private async Task RecreateLiveOutputWindowAsync(MonitorAsk ask = MonitorAsk.IfNeeded)
     {
-        _liveWindow?.Dispose();
+        var old = _liveWindow;
+        _liveWindow = null;
+        if (old != null)
+        {
+            old.Dispose();
+            try { old.Close(); } catch (InvalidOperationException) { /* already closed */ }
+        }
         
         if (_libVLC == null) return; // PHASE 2: Safety guard
 
         _liveWindow = new LiveOutputWindow(_libVLC);
+        _liveWindow.StateChanged += LiveWindow_StateChanged;
+        _liveWindow.HiddenByUser += LiveWindow_HiddenByUser;
         
         if (ViewModel != null)
         {
@@ -694,10 +739,419 @@ public partial class MainWindow : Window, IDisplayController
             ViewModel.ReconcilePlaybackStopped("Live output window recreated");
         }
         
-        PositionDisplayWindow(forceAskMonitor);
-        
-        _liveWindow.Show();
         _liveWindow.ShowBlank();
+        await ApplyProjectorOutputSafeAsync("output window recreated", ask, forceStatus: true);
+    }
+
+    // ----- Projector placement (Phase 1–3). Decisions live in Services/DisplaySelection.cs. -----
+
+    private enum MonitorAsk { Never, IfNeeded, Always }
+
+    /// <summary><see cref="ApplyProjectorOutputAsync"/> for fire-and-forget callers: never throws.</summary>
+    private async Task ApplyProjectorOutputSafeAsync(string reason, MonitorAsk ask, bool forceStatus)
+    {
+        try
+        {
+            await ApplyProjectorOutputAsync(reason, ask, forceStatus, CancellationToken.None);
+        }
+        catch (Exception ex)
+        {
+            Log.Error(ex, "Projector output ({Reason}) failed", reason);
+            HideOutputSafely();
+            SetProjectorLink(ProjectorLink.Error);
+            ReportProjector("Display error: the projector output is hidden so these controls stay usable.", isError: true, force: true);
+        }
+    }
+
+    /// <summary>
+    /// The one path that shows the projector output: finds the projector, moves the output there, verifies it,
+    /// and only then sets Topmost. On any failure the output is hidden and the operator's controls stay usable.
+    /// Media, playback position, volume and blanking are untouched.
+    /// </summary>
+    private async Task<DisplayRecoveryOutcome> ApplyProjectorOutputAsync(
+        string reason, MonitorAsk ask, bool forceStatus, CancellationToken cancellationToken)
+    {
+        await _placementLock.WaitAsync(cancellationToken);
+        try
+        {
+            return await ApplyProjectorOutputCoreAsync(reason, ask, forceStatus, cancellationToken);
+        }
+        finally
+        {
+            _placementLock.Release();
+        }
+    }
+
+    private async Task<DisplayRecoveryOutcome> ApplyProjectorOutputCoreAsync(
+        string reason, MonitorAsk ask, bool forceStatus, CancellationToken cancellationToken)
+    {
+        var window = _liveWindow;
+        if (window == null || window.IsDisposed)
+        {
+            Log.Warning("Projector output ({Reason}): no live output window", reason);
+            return DisplayRecoveryOutcome.Failed;
+        }
+
+        if (!_outputWanted)
+        {
+            HideOutputSafely();
+            return DisplayRecoveryOutcome.HiddenByOperator;
+        }
+
+        var monitors = _monitorService.GetMonitors();
+        var operatorMonitor = _monitorService.GetMonitorForWindow(this, monitors);
+        var choice = DisplaySelection.Resolve(monitors, operatorMonitor, SavedProjector.From(_settings));
+        Log.Information("Projector output ({Reason}): {Resolution}, projector {Projector}, controls on {Operator}",
+            reason, choice.Resolution, choice.Monitor?.ToString() ?? "none", operatorMonitor?.ToString() ?? "unknown");
+
+        var wantsAsk = ask == MonitorAsk.Always ||
+            (ask == MonitorAsk.IfNeeded && choice.Resolution is ProjectorResolution.NeedsOperatorChoice
+                or ProjectorResolution.ProjectorIsOperatorMonitor);
+
+        if (wantsAsk && choice.Candidates.Count > 0)
+        {
+            var dialog = new MonitorSelectionWindow(monitors, operatorMonitor, choice.Monitor);
+            if (IsLoaded)
+                dialog.Owner = this;
+
+            if (dialog.ShowDialog() == true && dialog.SelectedMonitor != null)
+                SaveProjectorChoice(dialog.SelectedMonitor, monitors);
+            else
+                Log.Information("Projector selection cancelled; keeping the previous choice");
+
+            // Screens may have changed while the dialog was open; resolve again from the saved choice.
+            // After a cancel this keeps the previous valid projector, or none.
+            monitors = _monitorService.GetMonitors();
+            operatorMonitor = _monitorService.GetMonitorForWindow(this, monitors);
+            choice = DisplaySelection.Resolve(monitors, operatorMonitor, SavedProjector.From(_settings));
+        }
+        else if (choice.Monitor != null && choice.ShouldSaveIdentity)
+        {
+            SaveProjectorChoice(choice.Monitor, monitors);
+        }
+
+        cancellationToken.ThrowIfCancellationRequested();
+        if (!_outputWanted || window != _liveWindow || window.IsDisposed)
+            return _outputWanted ? DisplayRecoveryOutcome.Failed : DisplayRecoveryOutcome.HiddenByOperator;
+
+        var target = choice.Monitor;
+        if (target == null)
+        {
+            if (_singleScreenTestMode)
+                return ShowSingleScreenTestOutput(window, operatorMonitor);
+
+            HideOutputSafely();
+            var needsChoice = choice.Resolution is ProjectorResolution.NeedsOperatorChoice
+                or ProjectorResolution.ProjectorIsOperatorMonitor;
+            SetProjectorLink(needsChoice ? ProjectorLink.Error : ProjectorLink.Disconnected);
+            ReportProjector(DisplaySelection.Describe(choice.Resolution),
+                isError: choice.Resolution != ProjectorResolution.NoSecondaryMonitor, force: forceStatus);
+            return needsChoice ? DisplayRecoveryOutcome.NeedsOperatorChoice : DisplayRecoveryOutcome.ProjectorMissing;
+        }
+
+        // A real projector is available, so any single-screen test window gives way to it.
+        _singleScreenOutputActive = false;
+        window.Topmost = false;
+
+        if (!window.IsVisible)
+        {
+            // Move it while still hidden so it appears straight on the projector, without taking focus.
+            _monitorService.PreMoveHiddenWindow(window, target);
+            window.ShowActivated = false;
+            window.Show();
+        }
+
+        var result = _monitorService.PositionWindowOnMonitor(window, target, operatorMonitor, monitors);
+        if (result.Success)
+        {
+            // Let WPF finish maximizing and laying out, then check again where the window really is.
+            await Dispatcher.InvokeAsync(() => { }, DispatcherPriority.ContextIdle);
+            if (window != _liveWindow || window.IsDisposed)
+                return DisplayRecoveryOutcome.Failed;
+            if (!_outputWanted)
+            {
+                HideOutputSafely();
+                return DisplayRecoveryOutcome.HiddenByOperator;
+            }
+            result = _monitorService.VerifyPlacement(window, target, operatorMonitor);
+        }
+
+        if (!result.Success)
+        {
+            HideOutputSafely();
+            SetProjectorLink(ProjectorLink.Error);
+            Log.Error("Projector output ({Reason}) failed placement on {Monitor}: {Message}", reason, target, result.Message);
+            ReportProjector("Could not place the output on the projector, so it is hidden and these controls stay usable.",
+                isError: true, force: forceStatus);
+            return DisplayRecoveryOutcome.Failed;
+        }
+
+        window.Topmost = true;
+        _projectorWidth = target.Width;
+        _projectorHeight = target.Height;
+        SetProjectorLink(ProjectorLink.Connected);
+        Log.Information("Projector output ({Reason}) verified on {Monitor}", reason, target);
+        ReportProjector($"Projector connected · {target.Width} × {target.Height}", isError: false, force: forceStatus);
+        return DisplayRecoveryOutcome.Restored;
+    }
+
+    private void SaveProjectorChoice(MonitorService.MonitorBounds projector, IReadOnlyList<MonitorService.MonitorBounds> monitors)
+    {
+        _settings.DisplayMonitorId = projector.MonitorId;
+        _settings.DisplayMonitorDeviceName = projector.DeviceName;
+        // Kept up to date so an older version of the app still finds the projector.
+        _settings.DisplayMonitorSide = DisplaySelection.LegacySide(projector, monitors);
+        _settings.DisplayMonitorCount = monitors.Count;
+        _settings.Save();
+        Log.Information("Projector saved: {Monitor} (id {Id})", projector, projector.MonitorId ?? "unavailable");
+    }
+
+    /// <summary>Hides the output without touching media: playlist, position, volume and blanking are kept.</summary>
+    private void HideOutputSafely()
+    {
+        var window = _liveWindow;
+        _singleScreenOutputActive = false;
+        if (window == null || window.IsDisposed) return;
+        window.Topmost = false;
+        if (window.IsVisible)
+            window.Hide();
+    }
+
+    /// <summary>Single-screen test: a small, non-topmost window in the corner of this screen.</summary>
+    private DisplayRecoveryOutcome ShowSingleScreenTestOutput(LiveOutputWindow window, MonitorService.MonitorBounds? operatorMonitor)
+    {
+        window.Topmost = false;
+        window.WindowStartupLocation = WindowStartupLocation.Manual;
+        window.WindowState = WindowState.Normal;
+        window.Width = 640;
+        window.Height = 360;
+
+        if (operatorMonitor != null)
+        {
+            // Bottom-right of this screen. WPF positions are in device-independent units.
+            var scale = VisualTreeHelper.GetDpi(this).DpiScaleX;
+            if (scale <= 0) scale = 1;
+            window.Left = operatorMonitor.Right / scale - window.Width - 24;
+            window.Top = operatorMonitor.Bottom / scale - window.Height - 72;
+        }
+
+        _singleScreenOutputActive = true;
+        if (!window.IsVisible)
+        {
+            window.ShowActivated = false;
+            window.Show();
+        }
+
+        ReportProjector("Single-screen test: the output is in a small window on this screen.", isError: false, force: true);
+        return DisplayRecoveryOutcome.Restored;
+    }
+
+    /// <summary>Shows projector status in the status area, skipping repeats of the same message unless forced.</summary>
+    private void ReportProjector(string message, bool isError, bool force)
+    {
+        if (!force && message == _lastProjectorMessage)
+            return;
+        _lastProjectorMessage = message;
+        ShowStatus(message, isError);
+    }
+
+    /// <summary>
+    /// The output's size changed (F11 / Escape, or Windows). Once layout settles, make sure it has not ended up
+    /// covering the operator's controls.
+    /// </summary>
+    private void LiveWindow_StateChanged(object? sender, EventArgs e)
+    {
+        Dispatcher.BeginInvoke(DispatcherPriority.ContextIdle, new Action(() =>
+        {
+            var window = _liveWindow;
+            if (window == null || window.IsDisposed || !window.IsVisible || !ReferenceEquals(sender, window))
+                return;
+
+            if (_singleScreenOutputActive)
+            {
+                if (window.WindowState == WindowState.Maximized)
+                {
+                    window.WindowState = WindowState.Normal;
+                    ShowStatus("Single-screen test: the output stays in a small window so it cannot cover these controls.");
+                }
+                return;
+            }
+
+            ProtectOperatorScreen();
+        }));
+    }
+
+    /// <summary>
+    /// <see cref="IDisplayRecoveryHost"/>: if the visible output is no longer safely on the projector, hide it
+    /// at once. Cheap; does not restart media.
+    /// </summary>
+    public void ProtectOperatorScreen()
+    {
+        var window = _liveWindow;
+        if (window == null || window.IsDisposed || !window.IsVisible || _singleScreenOutputActive)
+            return;
+
+        try
+        {
+            var monitors = _monitorService.GetMonitors();
+            var operatorMonitor = _monitorService.GetMonitorForWindow(this, monitors);
+            var choice = DisplaySelection.Resolve(monitors, operatorMonitor, SavedProjector.From(_settings));
+            var rect = MonitorService.GetWindowPixelRect(window);
+
+            var safe = choice.Monitor != null && rect != null &&
+                DisplaySelection.IsPlacementAcceptable(rect.Value, choice.Monitor, operatorMonitor);
+            if (safe)
+                return;
+
+            Log.Warning("Projector output is no longer safely on the projector ({Resolution}); hiding it", choice.Resolution);
+            HideOutputSafely();
+            SetProjectorLink(choice.Monitor == null ? ProjectorLink.Disconnected : ProjectorLink.Reconnecting);
+            ReportProjector(choice.Monitor == null
+                    ? "Projector disconnected. The output is hidden and will come back when the projector does."
+                    : "Projector reconnecting…",
+                isError: choice.Monitor == null, force: false);
+        }
+        catch (Exception ex)
+        {
+            Log.Error(ex, "Could not check the projector output; hiding it to keep the controls usable");
+            HideOutputSafely();
+            SetProjectorLink(ProjectorLink.Error);
+        }
+    }
+
+    /// <summary><see cref="IDisplayRecoveryHost"/>: restore the output the operator wants after a display change.</summary>
+    public Task<DisplayRecoveryOutcome> RecoverAsync(CancellationToken cancellationToken)
+    {
+        if (_isClosing)
+            return Task.FromResult(DisplayRecoveryOutcome.HiddenByOperator);
+        return ApplyProjectorOutputAsync("display change", MonitorAsk.Never, forceStatus: false, cancellationToken);
+    }
+
+    // ----- Phase 4: manual projector reset -----
+
+    private async void ResetProjector_Click(object sender, RoutedEventArgs e) => await ResetProjectorAsync();
+
+    /// <summary>
+    /// RESET PROJECTOR / Ctrl+Shift+R: cancel pending recovery, find the projector again and put the existing
+    /// output back on it, through the same path as automatic recovery. The window is recreated only if it no
+    /// longer exists. Playback, volume and blanking are not touched. Repeated presses never make a second window.
+    /// </summary>
+    private async Task ResetProjectorAsync()
+    {
+        if (EnsureVlcReady() == null) return;
+        if (_resetInProgress)
+        {
+            Log.Information("Reset projector ignored: a reset is already running");
+            return;
+        }
+
+        _resetInProgress = true;
+        try
+        {
+            Log.Information("Reset projector requested (output {Wanted})", _outputWanted ? "wanted" : "hidden on purpose");
+            _displayRecovery?.CancelPending();
+
+            if (_liveWindow == null || _liveWindow.IsDisposed)
+            {
+                Log.Warning("Reset projector: the output window no longer exists; recreating it");
+                await RecreateLiveOutputWindowAsync(MonitorAsk.Never);
+                return;
+            }
+
+            if (!_outputWanted)
+            {
+                // Respect the intentional hide: check the projector is there, but do not show the output.
+                var monitors = _monitorService.GetMonitors();
+                var choice = DisplaySelection.Resolve(monitors, _monitorService.GetMonitorForWindow(this, monitors),
+                    SavedProjector.From(_settings));
+                ReportProjector(choice.Monitor != null
+                        ? "Projector found. The output is still hidden; press SHOW / HIDE DISPLAY to show it."
+                        : DisplaySelection.Describe(choice.Resolution),
+                    isError: choice.Monitor == null, force: true);
+                return;
+            }
+
+            SetProjectorLink(ProjectorLink.Reconnecting);
+            ReportProjector("Resetting projector…", isError: false, force: true);
+
+            if (_displayRecovery != null)
+                await _displayRecovery.RecoverNowAsync("reset projector button");
+            else
+                await ApplyProjectorOutputSafeAsync("reset projector", MonitorAsk.Never, forceStatus: true);
+
+            // Always confirm the result through the status area, even if it repeats the last message.
+            RefreshProjectorStatus();
+            var final = ProjectorDisplayState.Describe(_displayState.Status, _displayState.Width, _displayState.Height);
+            var ok = _displayState.Status is ProjectorStatus.Connected or ProjectorStatus.Blanked;
+            ReportProjector(ok ? $"Reset complete: {final}" : $"Reset did not restore the projector. {_lastProjectorMessage}",
+                isError: !ok, force: true);
+        }
+        finally
+        {
+            _resetInProgress = false;
+        }
+    }
+
+    /// <summary>The operator pressed Alt+F4 on the projector window: treat it as an intentional hide.</summary>
+    private void LiveWindow_HiddenByUser(object? sender, EventArgs e)
+    {
+        if (!ReferenceEquals(sender, _liveWindow)) return;
+        _outputWanted = false;
+        _displayRecovery?.CancelPending();
+        HideOutputSafely();
+        ReportProjector("Projector output hidden. It stays hidden until you show it again.", isError: false, force: true);
+        RefreshProjectorStatus();
+    }
+
+    // ----- Phase 5: projector status indicator -----
+
+    private void SetProjectorLink(ProjectorLink link)
+    {
+        _projectorLink = link;
+        RefreshProjectorStatus();
+    }
+
+    /// <summary>Recomputes the shared projector status from the window, the operator's intent and the link.</summary>
+    private void RefreshProjectorStatus()
+    {
+        var window = _liveWindow;
+        var windowUsable = window != null && !window.IsDisposed;
+        var status = ProjectorDisplayState.Compute(
+            outputWanted: _outputWanted,
+            windowVisible: windowUsable && window!.IsVisible,
+            showingContent: windowUsable && window!.IsShowingContent,
+            singleScreenTest: _singleScreenOutputActive,
+            link: _projectorLink);
+
+        var connected = status is ProjectorStatus.Connected or ProjectorStatus.Blanked;
+        _displayState.Update(status, connected ? _projectorWidth : null, connected ? _projectorHeight : null);
+
+        // Phase 6: keep the display awake while the congregation can see the output, blanked included.
+        _displayPower?.SetKeepAwake(_displayState.OutputOnProjector);
+    }
+
+    private void ApplyProjectorStatusToUi()
+    {
+        var status = _displayState.Status;
+        ProjectorStatusText.Text = ProjectorDisplayState.Describe(status, _displayState.Width, _displayState.Height);
+        ProjectorStatusDot.Fill = status switch
+        {
+            ProjectorStatus.Connected => Brushes.LimeGreen,
+            ProjectorStatus.Blanked or ProjectorStatus.Reconnecting => Brushes.Gold,
+            ProjectorStatus.Disconnected or ProjectorStatus.Error => Brushes.Red,
+            _ => Brushes.Gray
+        };
+        ProjectorStatusPanel.ToolTip = status switch
+        {
+            ProjectorStatus.Connected => "The congregation sees the media.",
+            ProjectorStatus.Blanked => "The congregation sees a black screen.",
+            ProjectorStatus.Hidden => "The output is hidden. Press SHOW / HIDE DISPLAY to show it.",
+            ProjectorStatus.Reconnecting => "Waiting for the projector. Press RESET PROJECTOR if this does not clear.",
+            ProjectorStatus.Disconnected => "No projector output. Check the projector and its cable.",
+            ProjectorStatus.Error => "The output could not be placed. Press RESET PROJECTOR, or right-click SHOW / HIDE DISPLAY to choose the projector.",
+            ProjectorStatus.TestWindow => "Single-screen test: the output is in a small window on this screen.",
+            _ => null
+        };
     }
 
     private void CreatePlaylist_Click(object sender, RoutedEventArgs e)
@@ -1140,6 +1594,11 @@ public partial class MainWindow : Window, IDisplayController
             if (e.Key == Key.S)
             {
                 SavePlaylistInteractive(forceSaveAs: true);
+                e.Handled = true;
+            }
+            else if (e.Key == Key.R)
+            {
+                _ = ResetProjectorAsync();
                 e.Handled = true;
             }
             return;

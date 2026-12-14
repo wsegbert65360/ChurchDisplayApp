@@ -108,6 +108,17 @@ public class AppSettings
     public int DisplayMonitorCount { get; set; }
 
     /// <summary>
+    /// Persistent identity (device path) of the projector monitor. Survives display rearrangement.
+    /// Null for settings saved by older versions, which fall back to <see cref="DisplayMonitorSide"/>.
+    /// </summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? DisplayMonitorId { get; set; }
+
+    /// <summary>Windows device name (e.g. \\.\DISPLAY2) of the projector, used when the identity is unavailable.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? DisplayMonitorDeviceName { get; set; }
+
+    /// <summary>
     /// Optional VLC audio output device name to override auto-detection.
     /// When null or empty, VLC selects the default Windows audio device.
     /// Set this to the device name shown in the log file if VLC picks the

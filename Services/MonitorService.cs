@@ -5,6 +5,13 @@ using Serilog;
 
 namespace ChurchDisplayApp.Services;
 
+/// <summary>Result of moving the live output onto a monitor.</summary>
+public sealed record PlacementResult(bool Success, string Message)
+{
+    public static PlacementResult Ok(string message = "Placed") => new(true, message);
+    public static PlacementResult Fail(string message) => new(false, message);
+}
+
 public class MonitorService
 {
     [DllImport("user32.dll")]
@@ -21,6 +28,14 @@ public class MonitorService
     [DllImport("user32.dll")]
     private static extern bool GetWindowRect(IntPtr hWnd, out Rect rect);
 
+    [DllImport("user32.dll")]
+    private static extern IntPtr MonitorFromWindow(IntPtr hWnd, uint flags);
+
+    [DllImport("user32.dll")]
+    private static extern IntPtr MonitorFromPoint(Point32 pt, uint flags);
+
+    private const uint MONITOR_DEFAULTTONULL = 0;
+    private const uint MONITOR_DEFAULTTONEAREST = 2;
     private const uint SWP_NOZORDER = 0x0004;
     private const uint SWP_NOACTIVATE = 0x0010;
 
@@ -46,6 +61,13 @@ public class MonitorService
         public int bottom;
     }
 
+    [StructLayout(LayoutKind.Sequential)]
+    private struct Point32
+    {
+        public int x;
+        public int y;
+    }
+
     public class MonitorBounds
     {
         public int Left { get; set; }
@@ -55,12 +77,22 @@ public class MonitorService
         public bool IsPrimary { get; set; }
         public IntPtr Handle { get; set; }
 
+        /// <summary>Windows device name, e.g. <c>\\.\DISPLAY2</c>. Can change when displays are rearranged.</summary>
+        public string? DeviceName { get; set; }
+
+        /// <summary>The monitor's own name (e.g. "EPSON PJ"), when Windows reports one.</summary>
+        public string? FriendlyName { get; set; }
+
+        /// <summary>Persistent identifier (the monitor's device path), when Windows reports one.</summary>
+        public string? MonitorId { get; set; }
+
         public int Width => Right - Left;
         public int Height => Bottom - Top;
 
         public override string ToString()
         {
-            return $"{Width}x{Height} at ({Left},{Top}){(IsPrimary ? " [Primary]" : "")}";
+            var name = string.IsNullOrEmpty(FriendlyName) ? DeviceName : $"{FriendlyName} {DeviceName}";
+            return $"{name} {Width}x{Height} at ({Left},{Top}){(IsPrimary ? " [Primary]" : "")}".Trim();
         }
     }
 
@@ -85,17 +117,14 @@ public class MonitorService
                 Right = mi.rcMonitor.right,
                 Bottom = mi.rcMonitor.bottom,
                 IsPrimary = isPrimary,
-                Handle = hMonitor
+                Handle = hMonitor,
+                DeviceName = string.IsNullOrEmpty(mi.szDevice) ? null : mi.szDevice
             });
 
             return true;
         }
 
         EnumDisplayMonitors(IntPtr.Zero, IntPtr.Zero, EnumCallback, IntPtr.Zero);
-
-        Log.Information("EnumDisplayMonitors found {Count} monitor(s): {Monitors}",
-            results.Count,
-            string.Join(", ", results.Select(m => m.ToString())));
 
         // Fallback: If Win32 found fewer than 2, try System.Windows.Forms.Screen.AllScreens
         // which uses a different enumeration method and can detect displays in "Duplicate" mode
@@ -113,13 +142,21 @@ public class MonitorService
                     results.Clear();
                     foreach (var screen in screens)
                     {
+                        var center = new Point32
+                        {
+                            x = screen.Bounds.Left + screen.Bounds.Width / 2,
+                            y = screen.Bounds.Top + screen.Bounds.Height / 2
+                        };
                         results.Add(new MonitorBounds
                         {
                             Left = screen.Bounds.Left,
                             Top = screen.Bounds.Top,
                             Right = screen.Bounds.Right,
                             Bottom = screen.Bounds.Bottom,
-                            IsPrimary = screen.Primary
+                            IsPrimary = screen.Primary,
+                            // A handle lets placement be verified with MonitorFromWindow.
+                            Handle = MonitorFromPoint(center, MONITOR_DEFAULTTONULL),
+                            DeviceName = screen.DeviceName
                         });
                     }
                     Log.Information("Using Screen.AllScreens fallback: {Count} monitor(s)", results.Count);
@@ -131,13 +168,101 @@ public class MonitorService
             }
         }
 
+        AddDisplayIdentities(results);
+
+        Log.Information("Found {Count} monitor(s): {Monitors}",
+            results.Count,
+            string.Join(", ", results.Select(m => m.ToString())));
+
         return results;
     }
 
-    public void PositionWindowOnMonitor(Window window, MonitorBounds monitor)
+    /// <summary>Fills in friendly names and persistent identifiers from the Windows display configuration.</summary>
+    private static void AddDisplayIdentities(List<MonitorBounds> monitors)
+    {
+        try
+        {
+            var identities = DisplayConfig.GetIdentitiesByDeviceName();
+            foreach (var m in monitors)
+            {
+                if (m.DeviceName != null && identities.TryGetValue(m.DeviceName, out var id))
+                {
+                    m.FriendlyName = id.FriendlyName;
+                    m.MonitorId = id.DevicePath;
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            // Identity is an improvement, not a requirement: selection falls back to the device name.
+            Log.Warning(ex, "Could not read display identities; using device names only");
+        }
+    }
+
+    /// <summary>The monitor that holds most of <paramref name="window"/> (the operator's screen for the main window).</summary>
+    public MonitorBounds? GetMonitorForWindow(Window window, IReadOnlyList<MonitorBounds> monitors)
+    {
+        try
+        {
+            var hwnd = new WindowInteropHelper(window).Handle;
+            if (hwnd == IntPtr.Zero)
+                return monitors.FirstOrDefault(m => m.IsPrimary);
+
+            var hMon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+            return monitors.FirstOrDefault(m => m.Handle == hMon) ?? monitors.FirstOrDefault(m => m.IsPrimary);
+        }
+        catch (Exception ex)
+        {
+            Log.Warning(ex, "Could not find the monitor for window {Title}", window.Title);
+            return monitors.FirstOrDefault(m => m.IsPrimary);
+        }
+    }
+
+    /// <summary>The window's current rectangle in screen pixels, or null when it has no handle.</summary>
+    public static PixelRect? GetWindowPixelRect(Window window)
+    {
+        var hwnd = new WindowInteropHelper(window).Handle;
+        if (hwnd == IntPtr.Zero || !GetWindowRect(hwnd, out var r))
+            return null;
+        return new PixelRect(r.left, r.top, r.right, r.bottom);
+    }
+
+    /// <summary>
+    /// Moves a window that is not yet visible onto <paramref name="monitor"/>, so that showing it does not
+    /// flash it on the operator's screen. Does not maximize.
+    /// </summary>
+    public void PreMoveHiddenWindow(Window window, MonitorBounds monitor)
+    {
+        try
+        {
+            window.WindowStartupLocation = WindowStartupLocation.Manual;
+            var hwnd = new WindowInteropHelper(window).EnsureHandle();
+            SetWindowPos(hwnd, IntPtr.Zero, monitor.Left, monitor.Top, monitor.Width, monitor.Height,
+                SWP_NOZORDER | SWP_NOACTIVATE);
+        }
+        catch (Exception ex)
+        {
+            Log.Warning(ex, "Could not pre-position the hidden live window");
+        }
+    }
+
+    /// <summary>
+    /// Moves <paramref name="window"/> onto <paramref name="monitor"/> and maximizes it there.
+    /// Refuses (and does not move) when the monitor is no longer connected or is the operator's screen.
+    /// The caller must still call <see cref="VerifyPlacement"/> after WPF layout settles, and must not set
+    /// Topmost unless both checks succeed.
+    /// </summary>
+    public PlacementResult PositionWindowOnMonitor(Window window, MonitorBounds monitor,
+        MonitorBounds? operatorMonitor = null, IReadOnlyList<MonitorBounds>? currentMonitors = null)
     {
         if (window == null || monitor == null)
-            return;
+            return PlacementResult.Fail("No window or monitor");
+
+        if (currentMonitors != null && !currentMonitors.Any(m => DisplaySelection.SameMonitor(m, monitor)))
+            return PlacementResult.Fail($"Monitor {monitor} is no longer connected");
+
+        if (operatorMonitor != null && DisplaySelection.SameMonitor(operatorMonitor, monitor))
+            return PlacementResult.Fail($"Monitor {monitor} is the operator's screen");
 
         try
         {
@@ -148,57 +273,74 @@ public class MonitorService
             var hwnd = new WindowInteropHelper(window).EnsureHandle();
             window.WindowState = WindowState.Normal;
 
-            if (!SetWindowPos(hwnd, IntPtr.Zero, monitor.Left, monitor.Top, monitor.Width, monitor.Height,
-                    SWP_NOZORDER | SWP_NOACTIVATE))
+            // Move twice. When the target monitor has a different scale than the one the window is on
+            // (4K at 150% vs 1080p at 100%), the first move makes WPF resize the window for the new DPI,
+            // which can leave most of it back on the operator's screen. The second move, now that the
+            // window already has the target's DPI, puts it at the exact pixel bounds.
+            for (var attempt = 0; attempt < 2; attempt++)
             {
-                Log.Warning("SetWindowPos failed (error {Error}) moving live window to {Monitor}",
-                    Marshal.GetLastWin32Error(), monitor);
+                if (!SetWindowPos(hwnd, IntPtr.Zero, monitor.Left, monitor.Top, monitor.Width, monitor.Height,
+                        SWP_NOZORDER | SWP_NOACTIVATE))
+                {
+                    Log.Warning("SetWindowPos failed (error {Error}) moving live window to {Monitor}",
+                        Marshal.GetLastWin32Error(), monitor);
+                }
             }
 
             GetWindowRect(hwnd, out var placed);
             Log.Information("Live window moved to monitor {Monitor}; window now at ({Left},{Top}) {Width}x{Height}",
                 monitor, placed.left, placed.top, placed.right - placed.left, placed.bottom - placed.top);
 
+            // Maximize goes to whichever monitor holds most of the window, so check it is really there first.
+            if (monitor.Handle != IntPtr.Zero && MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) != monitor.Handle)
+            {
+                Log.Warning("Live window is not on the chosen monitor {Monitor} after moving; retrying once", monitor);
+                SetWindowPos(hwnd, IntPtr.Zero, monitor.Left, monitor.Top, monitor.Width, monitor.Height,
+                    SWP_NOZORDER | SWP_NOACTIVATE);
+            }
+
+            // Never maximize a window that is not on the projector: it would fill the operator's screen.
+            var beforeMaximize = VerifyPlacement(window, monitor, operatorMonitor);
+            if (!beforeMaximize.Success)
+                return beforeMaximize;
+
             window.WindowState = WindowState.Maximized;
+            return VerifyPlacement(window, monitor, operatorMonitor);
         }
         catch (Exception ex)
         {
             Log.Warning(ex, "Error positioning window on monitor");
+            return PlacementResult.Fail($"Error positioning the output: {ex.Message}");
         }
     }
 
-    /// <summary>
-    /// Picks the monitor for the projector output. Uses the operator's saved Left/Right choice and only
-    /// asks again when nothing is saved, the number of monitors has changed, or <paramref name="forceAsk"/> is set.
-    /// </summary>
-    public MonitorBounds? SelectDisplayMonitor(List<MonitorBounds> monitors, AppSettings settings, bool forceAsk = false)
+    /// <summary>Checks that the window really is on <paramref name="monitor"/> and not covering the operator's screen.</summary>
+    public PlacementResult VerifyPlacement(Window window, MonitorBounds monitor, MonitorBounds? operatorMonitor)
     {
-        if (monitors == null || monitors.Count == 0)
-            return null;
-
-        if (monitors.Count == 1)
-            return monitors[0];
-
-        var side = settings.DisplayMonitorSide;
-        var needsAsk = forceAsk || side == null || settings.DisplayMonitorCount != monitors.Count;
-
-        if (needsAsk)
+        try
         {
-            var selectionWindow = new MonitorSelectionWindow();
-            if (Application.Current?.MainWindow is { IsLoaded: true } owner)
-                selectionWindow.Owner = owner;
+            var hwnd = new WindowInteropHelper(window).Handle;
+            if (hwnd == IntPtr.Zero)
+                return PlacementResult.Fail("Live window has no handle");
 
-            if (selectionWindow.ShowDialog() == true)
-            {
-                side = selectionWindow.Result == MonitorSelectionWindow.SelectionResult.Left ? "Left" : "Right";
-                settings.DisplayMonitorSide = side;
-                settings.DisplayMonitorCount = monitors.Count;
-                settings.Save();
-                Log.Information("Display monitor set to {Side} ({Count} monitors)", side, monitors.Count);
-            }
+            if (monitor.Handle != IntPtr.Zero && MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) != monitor.Handle)
+                return PlacementResult.Fail($"Live window is not on {monitor}");
+
+            var rect = GetWindowPixelRect(window);
+            if (rect == null)
+                return PlacementResult.Fail("Could not read the live window position");
+
+            if (!DisplaySelection.IsPlacementAcceptable(rect.Value, monitor, operatorMonitor))
+                return PlacementResult.Fail(
+                    $"Live window at ({rect.Value.Left},{rect.Value.Top}) {rect.Value.Width}x{rect.Value.Height} does not fit {monitor}");
+
+            return PlacementResult.Ok();
         }
-
-        return PickBySide(monitors, side ?? "Right");
+        catch (Exception ex)
+        {
+            Log.Warning(ex, "Error verifying live window placement");
+            return PlacementResult.Fail($"Error verifying placement: {ex.Message}");
+        }
     }
 
     /// <summary>Returns the leftmost or rightmost monitor on the desktop.</summary>

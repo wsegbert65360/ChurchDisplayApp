@@ -132,9 +132,23 @@
                             <Button.ContextMenu>
                                 <ContextMenu>
                                     <MenuItem Header="Choose Display Monitor…" Click="ChooseDisplayMonitor_Click" />
+                                    <MenuItem Header="Single-Screen Test Mode" IsCheckable="True" Click="SingleScreenTest_Click"
+                                              ToolTip="With only one screen, show the output in a small window on this screen. Turns off when the app restarts." />
                                 </ContextMenu>
                             </Button.ContextMenu>
                         </Button>
+                        <Button Style="{StaticResource ModernButtonStyle}" Click="ResetProjector_Click"
+                                Focusable="False" Content="RESET PROJECTOR"
+                                ToolTip="Find the projector again and put the output back on it, without stopping the media. (Ctrl+Shift+R)"
+                                MinWidth="0" Height="28" FontSize="11" Padding="4,0" Margin="0,4,0,0" />
+                        <!-- Projector status: what the congregation is seeing right now. -->
+                        <StackPanel x:Name="ProjectorStatusPanel" Orientation="Horizontal" Margin="2,6,2,0"
+                                    ToolTip="What the projector is showing right now">
+                            <Ellipse x:Name="ProjectorStatusDot" Width="10" Height="10" Fill="Gray"
+                                     VerticalAlignment="Center" Margin="0,0,6,0" />
+                            <TextBlock x:Name="ProjectorStatusText" Text="Projector Reconnecting" FontSize="11"
+                                       FontWeight="SemiBold" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" />
+                        </StackPanel>
                         <TextBlock x:Name="StatusText" FontSize="11" TextWrapping="Wrap"
                                    Margin="2,6,2,0" Visibility="Collapsed" />
                     </StackPanel>
