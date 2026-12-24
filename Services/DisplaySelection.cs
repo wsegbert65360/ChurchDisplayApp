@@ -30,10 +30,13 @@ public sealed record ProjectorChoice(
 
     /// <summary>
     /// True when the chosen monitor's identity should be written to settings. Never for a device-name match:
-    /// the name may now belong to a different monitor, and saving it would make the guess permanent.
+    /// the name may now belong to a different monitor, and saving it would make the guess permanent. Likewise
+    /// an automatic pick is saved only once Windows reports the monitor's hardware ID; until then it is used
+    /// for this session and tried again on the next resolve.
     /// </summary>
-    public bool ShouldSaveIdentity => Resolution is ProjectorResolution.OnlySecondary
-        or ProjectorResolution.LegacySide;
+    public bool ShouldSaveIdentity =>
+        (Resolution is ProjectorResolution.OnlySecondary or ProjectorResolution.LegacySide)
+        && !string.IsNullOrEmpty(Monitor?.MonitorId);
 }
 
 /// <summary>The saved projector preference, detached from <see cref="AppSettings"/> so it can be tested.</summary>

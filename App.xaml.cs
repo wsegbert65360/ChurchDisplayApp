@@ -69,6 +69,9 @@ public partial class App : Application
 
         Log.Information("Application starting...");
 
+        // Must run before VLC starts: prevents a crash when a video closes.
+        GraphicsLibraryGuard.PinLibraries();
+
         CleanupOrphanedSnapshots();
 
         AppDomain.CurrentDomain.UnhandledException += (s, args) =>

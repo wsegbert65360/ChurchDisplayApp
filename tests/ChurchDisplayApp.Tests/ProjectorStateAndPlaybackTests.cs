@@ -170,6 +170,22 @@ public class DisplayPowerServiceTests
     }
 
     [Fact]
+    public void Failed_request_is_sent_again_on_the_next_call()
+    {
+        // Review finding: one failure used to make every later SetKeepAwake(true) a skipped repeat.
+        var native = new FakeNative { Result = 0 };
+        using var service = new DisplayPowerService(native.Call);
+        service.SetKeepAwake(true);
+        WaitFor(() => native.Calls.Count == 1);
+        Thread.Sleep(50); // let the power thread record the failure
+
+        native.Result = 1;
+        service.SetKeepAwake(true);
+        WaitFor(() => service.IsKeepingAwake);
+        Assert.Equal(2, native.Calls.Count);
+    }
+
+    [Fact]
     public void Nothing_is_sent_when_never_requested()
     {
         var native = new FakeNative();

@@ -1002,7 +1002,18 @@ public partial class MainWindow : Window, IDisplayController, IDisplayRecoveryHo
             SetProjectorLink(needsChoice ? ProjectorLink.Error : ProjectorLink.Disconnected);
             ReportProjector(DisplaySelection.Describe(choice.Resolution),
                 isError: choice.Resolution != ProjectorResolution.NoSecondaryMonitor, force: forceStatus);
-            return needsChoice ? DisplayRecoveryOutcome.NeedsOperatorChoice : DisplayRecoveryOutcome.ProjectorMissing;
+            if (needsChoice)
+                return DisplayRecoveryOutcome.NeedsOperatorChoice;
+
+            // A projector saved by hardware ID cannot be checked while Windows reports no display IDs at all
+            // (it often doesn't for a moment during an HDMI change). Report that so recovery keeps looking.
+            var identitiesUnavailable = choice.Resolution == ProjectorResolution.SavedProjectorMissing
+                && !string.IsNullOrEmpty(_settings.DisplayMonitorId)
+                && monitors.Count > 0
+                && monitors.All(m => string.IsNullOrEmpty(m.MonitorId));
+            if (identitiesUnavailable)
+                Log.Warning("Projector output ({Reason}): Windows reported no display identities; will check again", reason);
+            return identitiesUnavailable ? DisplayRecoveryOutcome.IdentitiesUnavailable : DisplayRecoveryOutcome.ProjectorMissing;
         }
 
         // A real projector is available, so any single-screen test window gives way to it.
@@ -1138,7 +1149,16 @@ public partial class MainWindow : Window, IDisplayController, IDisplayRecoveryHo
                 return;
             }
 
+            // Placement changes the window state itself and verifies the result, so leave it alone meanwhile.
+            if (_placementLock.CurrentCount == 0)
+                return;
+
             ProtectOperatorScreen();
+
+            // If that hid the output (say it was un-maximized or minimized off the projector), put it back:
+            // no display change will arrive to trigger recovery on its own.
+            if (_outputWanted && !window.IsVisible && ReferenceEquals(window, _liveWindow))
+                _displayRecovery?.NotifyDisplayChanged("output window state changed");
         }));
     }
 

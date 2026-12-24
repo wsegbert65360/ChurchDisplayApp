@@ -95,6 +95,34 @@ public class DisplayRecoveryServiceTests
         Assert.Equal(8, host.RecoverCalls);
     }
 
+    [Fact]
+    public async Task Keeps_checking_while_windows_reports_no_display_ids()
+    {
+        // Review finding: a brief loss of display IDs must not make recovery give up after the normal retries.
+        var host = new FakeHost(DisplayRecoveryOutcome.Restored,
+            Enumerable.Repeat(DisplayRecoveryOutcome.IdentitiesUnavailable, 6).ToArray());
+        using var service = new DisplayRecoveryService(host, work => work(), TimeSpan.FromMilliseconds(10),
+            new[] { Short, Short, Short }, subscribeToSystemEvents: false, identityRetries: 5);
+
+        service.NotifyDisplayChanged("hdmi");
+        await service.LastRun;
+
+        Assert.Equal(7, host.RecoverCalls); // 6 without IDs, then restored
+    }
+
+    [Fact]
+    public async Task Identity_retries_are_bounded()
+    {
+        var host = new FakeHost(DisplayRecoveryOutcome.IdentitiesUnavailable);
+        using var service = new DisplayRecoveryService(host, work => work(), TimeSpan.FromMilliseconds(10),
+            new[] { Short, Short, Short }, subscribeToSystemEvents: false, identityRetries: 2);
+
+        service.NotifyDisplayChanged("hdmi");
+        await service.LastRun;
+
+        Assert.Equal(6, host.RecoverCalls); // first try + 3 retries + 2 identity retries
+    }
+
     [Theory]
     [InlineData(DisplayRecoveryOutcome.HiddenByOperator)]
     [InlineData(DisplayRecoveryOutcome.NeedsOperatorChoice)]

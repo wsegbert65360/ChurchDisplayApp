@@ -43,13 +43,26 @@ public class DisplaySelectionTests
     [Fact]
     public void Projector_on_the_right_is_found()
     {
-        var op = M(0, 0, primary: true);
-        var pj = M(1920, 0);
+        var op = M(0, 0, primary: true, id: "op");
+        var pj = M(1920, 0, id: "pj");
         var choice = DisplaySelection.Resolve(new[] { op, pj }, op, Nothing);
 
         Assert.Equal(ProjectorResolution.OnlySecondary, choice.Resolution);
         Assert.Same(pj, choice.Monitor);
         Assert.True(choice.ShouldSaveIdentity);
+    }
+
+    [Fact]
+    public void Automatic_pick_without_a_hardware_id_is_used_but_not_saved()
+    {
+        // Review finding: saving only \\.\DISPLAY2 here would make a device-name guess permanent.
+        var op = M(0, 0, primary: true, device: @"\\.\DISPLAY1");
+        var pj = M(1920, 0, device: @"\\.\DISPLAY2");
+        var choice = DisplaySelection.Resolve(new[] { op, pj }, op, Nothing);
+
+        Assert.Equal(ProjectorResolution.OnlySecondary, choice.Resolution);
+        Assert.Same(pj, choice.Monitor);
+        Assert.False(choice.ShouldSaveIdentity);
     }
 
     [Fact]
@@ -197,8 +210,8 @@ public class DisplaySelectionTests
     public void Legacy_side_setting_still_works_with_two_monitors()
     {
         // Settings from 1.4.x: only Left/Right and the count.
-        var op = M(0, 0, primary: true);
-        var pj = M(-1920, 0);
+        var op = M(0, 0, primary: true, id: "op");
+        var pj = M(-1920, 0, id: "pj");
         var choice = DisplaySelection.Resolve(new[] { op, pj }, op, new SavedProjector(null, null, "Left", 2));
 
         Assert.Same(pj, choice.Monitor);

@@ -15,7 +15,12 @@ public enum DisplayRecoveryOutcome
     /// <summary>The operator must pick a projector; automatic recovery will not guess.</summary>
     NeedsOperatorChoice,
     /// <summary>The projector is there but the output could not be placed on it.</summary>
-    Failed
+    Failed,
+    /// <summary>
+    /// A projector is saved by hardware ID, but Windows reported no display IDs at all, so it cannot be checked.
+    /// Usually brief during an HDMI change; recovery keeps checking instead of giving up after the retries.
+    /// </summary>
+    IdentitiesUnavailable
 }
 
 /// <summary>The window-side half of recovery. All calls arrive on the UI thread.</summary>
@@ -42,10 +47,16 @@ public sealed class DisplayRecoveryService : IDisposable
     public static readonly IReadOnlyList<TimeSpan> DefaultRetryDelays =
         new[] { TimeSpan.FromSeconds(2), TimeSpan.FromSeconds(5), TimeSpan.FromSeconds(10) };
 
+    /// <summary>
+    /// Extra attempts, at the last retry delay, while Windows reports no display IDs (about 5 minutes by default).
+    /// </summary>
+    public const int DefaultIdentityRetries = 30;
+
     private readonly IDisplayRecoveryHost _host;
     private readonly Func<Func<Task>, Task> _runOnUi;
     private readonly TimeSpan _debounce;
     private readonly IReadOnlyList<TimeSpan> _retryDelays;
+    private readonly int _identityRetries;
     private readonly bool _subscribed;
     private readonly object _gate = new();
     private readonly SemaphoreSlim _recoveryLock = new(1, 1);
@@ -57,17 +68,22 @@ public sealed class DisplayRecoveryService : IDisposable
     /// <param name="debounce">Quiet period after the last notification before recovering.</param>
     /// <param name="retryDelays">Waits between unsuccessful attempts. After the last one, recovery waits for the next event.</param>
     /// <param name="subscribeToSystemEvents">False in tests.</param>
+    /// <param name="identityRetries">
+    /// Extra attempts after the retries while the outcome is <see cref="DisplayRecoveryOutcome.IdentitiesUnavailable"/>.
+    /// </param>
     public DisplayRecoveryService(
         IDisplayRecoveryHost host,
         Func<Func<Task>, Task> runOnUi,
         TimeSpan? debounce = null,
         IReadOnlyList<TimeSpan>? retryDelays = null,
-        bool subscribeToSystemEvents = true)
+        bool subscribeToSystemEvents = true,
+        int identityRetries = DefaultIdentityRetries)
     {
         _host = host ?? throw new ArgumentNullException(nameof(host));
         _runOnUi = runOnUi ?? throw new ArgumentNullException(nameof(runOnUi));
         _debounce = debounce ?? DefaultDebounce;
         _retryDelays = retryDelays ?? DefaultRetryDelays;
+        _identityRetries = Math.Max(0, identityRetries);
 
         if (subscribeToSystemEvents)
         {
@@ -180,13 +196,18 @@ public sealed class DisplayRecoveryService : IDisposable
                     or DisplayRecoveryOutcome.NeedsOperatorChoice)
                     return;
 
-                if (attempt >= _retryDelays.Count)
+                // While Windows reports no display IDs the saved projector cannot be checked at all, so keep
+                // looking (at the slowest retry pace) for a while instead of waiting for an event that may
+                // already have passed.
+                var limit = _retryDelays.Count
+                    + (outcome == DisplayRecoveryOutcome.IdentitiesUnavailable ? _identityRetries : 0);
+                if (attempt >= limit || _retryDelays.Count == 0)
                 {
                     Log.Information("Display recovery gave up after {Attempts} attempts; waiting for the next display change", attempt + 1);
                     return;
                 }
 
-                await Task.Delay(_retryDelays[attempt], token);
+                await Task.Delay(_retryDelays[Math.Min(attempt, _retryDelays.Count - 1)], token);
             }
         }
         catch (OperationCanceledException)

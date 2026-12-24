@@ -32,6 +32,7 @@ public sealed class LivePreviewController
     private long? _lastSession;
     private ProjectorStatus _lastStatus = ProjectorStatus.Connected;
     private DateTime _lastFrameUtc = DateTime.MinValue;
+    private readonly PreviewBackoff _videoBackoff = new();
     private bool _updateInProgress;
     // Set when a change arrived (or a result was discarded) while an update was running; triggers one more pass.
     private bool _refreshPending;
@@ -140,6 +141,7 @@ public sealed class LivePreviewController
         {
             _previewImage.Source = BlackFrame;
             _lastFrameUtc = DateTime.MinValue;
+            _videoBackoff.Reset();
         }
         _lastPath = currentPath;
         if (session != null) _lastSession = session; // pause/blank keep the session; null means stopped/image
@@ -181,6 +183,13 @@ public sealed class LivePreviewController
             return;
         }
 
+        // VLC keeps failing to give a frame of this video: ask only now and then.
+        if (kind == PreviewKind.Video && liveWindow.IsPlaying && !_videoBackoff.ShouldAttempt(DateTime.UtcNow))
+        {
+            _previewLabel.Text = $"{statusLabel} · Waiting for video…";
+            return;
+        }
+
         // Capture what this snapshot is for, so the result can be checked after the await.
         var requested = Capture(liveWindow, status);
 
@@ -203,12 +212,15 @@ public sealed class LivePreviewController
             if (!ReferenceEquals(snapshot, _previewImage.Source))
                 _previewImage.Source = snapshot;
             _lastFrameUtc = DateTime.UtcNow;
+            _videoBackoff.RecordSuccess();
             _previewLabel.Text = statusLabel;
             return;
         }
 
         if (kind == PreviewKind.Video && liveWindow.IsPlaying)
         {
+            _videoBackoff.RecordFailure(DateTime.UtcNow);
+
             // No fresh frame: say so rather than let an old frame pass for the current one.
             var stale = _lastFrameUtc == DateTime.MinValue || DateTime.UtcNow - _lastFrameUtc > StaleFrameAfter;
             _previewLabel.Text = stale ? $"{statusLabel} · Waiting for video…" : statusLabel;
