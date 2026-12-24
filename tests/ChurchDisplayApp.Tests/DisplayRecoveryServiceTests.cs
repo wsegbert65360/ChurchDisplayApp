@@ -111,6 +111,22 @@ public class DisplayRecoveryServiceTests
     }
 
     [Fact]
+    public async Task Manual_reset_does_not_wait_for_the_identity_retries()
+    {
+        // The RESET PROJECTOR button is locked until this returns; the long checks continue in the background.
+        var host = new FakeHost(DisplayRecoveryOutcome.IdentitiesUnavailable);
+        using var service = new DisplayRecoveryService(host, work => work(), TimeSpan.FromMilliseconds(10),
+            new[] { Short, Short, Short }, subscribeToSystemEvents: false, identityRetries: 100000);
+
+        await service.RecoverNowAsync("reset").WaitAsync(TimeSpan.FromSeconds(10));
+        var background = service.LastRun;
+        Assert.False(background.IsCompleted);
+
+        service.CancelPending();
+        await background.WaitAsync(TimeSpan.FromSeconds(10));
+    }
+
+    [Fact]
     public async Task Identity_retries_are_bounded()
     {
         var host = new FakeHost(DisplayRecoveryOutcome.IdentitiesUnavailable);

@@ -379,7 +379,11 @@ public class MonitorService
                 return PlacementResult.Fail("Live window has no handle");
 
             if (monitor.Handle != IntPtr.Zero && MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) != monitor.Handle)
-                return PlacementResult.Fail($"Live window is not on {monitor}");
+            {
+                var at = GetWindowPixelRect(window);
+                var where = at == null ? "position unknown" : $"({at.Value.Left},{at.Value.Top}) {at.Value.Width}x{at.Value.Height}";
+                return PlacementResult.Fail($"Live window is not on {monitor}; it is at {where}, {window.WindowState}");
+            }
 
             var rect = GetWindowPixelRect(window);
             if (rect == null)

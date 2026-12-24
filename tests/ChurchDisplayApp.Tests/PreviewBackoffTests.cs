@@ -10,8 +10,8 @@ public class PreviewBackoffTests
     private static PreviewBackoff Slowed()
     {
         var backoff = new PreviewBackoff();
-        for (var i = 0; i < PreviewBackoff.FailuresBeforeSlowing; i++)
-            backoff.RecordFailure(Now);
+        for (var i = PreviewBackoff.FailuresBeforeSlowing - 1; i >= 0; i--)
+            backoff.RecordFailure(Now - i * PreviewBackoff.FailingFor); // the last one is at Now
         return backoff;
     }
 
@@ -22,6 +22,16 @@ public class PreviewBackoffTests
         for (var i = 0; i < PreviewBackoff.FailuresBeforeSlowing - 1; i++)
             backoff.RecordFailure(Now);
         Assert.True(backoff.ShouldAttempt(Now));
+    }
+
+    [Fact]
+    public void AVideoThatIsSlowToStartKeepsFullSpeed()
+    {
+        // Five tries a second for two seconds, before VLC has its first frame.
+        var backoff = new PreviewBackoff();
+        for (var i = 0; i < 10; i++)
+            backoff.RecordFailure(Now.AddMilliseconds(200 * i));
+        Assert.True(backoff.ShouldAttempt(Now.AddSeconds(2)));
     }
 
     [Fact]

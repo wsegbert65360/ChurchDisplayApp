@@ -196,6 +196,16 @@ public sealed class DisplayRecoveryService : IDisposable
                     or DisplayRecoveryOutcome.NeedsOperatorChoice)
                     return;
 
+                // A manual reset waits for this run, and the button is locked meanwhile. Do not hold it for the long
+                // identity checks: finish now and carry on in the background.
+                if (!debounce && _identityRetries > 0 && attempt >= _retryDelays.Count
+                    && outcome == DisplayRecoveryOutcome.IdentitiesUnavailable)
+                {
+                    token.ThrowIfCancellationRequested();
+                    NotifyDisplayChanged($"{reason}, still checking");
+                    return;
+                }
+
                 // While Windows reports no display IDs the saved projector cannot be checked at all, so keep
                 // looking (at the slowest retry pace) for a while instead of waiting for an event that may
                 // already have passed.

@@ -300,15 +300,16 @@ public partial class MainWindow : Window, IDisplayController, IDisplayRecoveryHo
                 // Restore sidebar width
                 ApplySavedSidebarWidth();
 
+                // Watch for the projector being unplugged, powered on later, or changing resolution.
+                // Created before the first placement, so that a failed start can be retried.
+                _displayRecovery?.Dispose();
+                _displayRecovery = new DisplayRecoveryService(this, work => Dispatcher.InvokeAsync(work).Task.Unwrap());
+
                 // Projector output: shown only after it is verified to be on the projector, never over these
                 // controls. With one screen it stays hidden until a projector appears.
                 _liveWindow.ShowBlank();
                 _outputWanted = true;
                 _ = ApplyProjectorOutputSafeAsync("startup", MonitorAsk.IfNeeded, forceStatus: false);
-
-                // Watch for the projector being unplugged, powered on later, or changing resolution.
-                _displayRecovery?.Dispose();
-                _displayRecovery = new DisplayRecoveryService(this, work => Dispatcher.InvokeAsync(work).Task.Unwrap());
 
                 // Start progress update timer
                 _progressUpdateTimer = new System.Windows.Threading.DispatcherTimer
@@ -903,12 +904,18 @@ public partial class MainWindow : Window, IDisplayController, IDisplayRecoveryHo
 
     private enum MonitorAsk { Never, IfNeeded, Always }
 
-    /// <summary><see cref="ApplyProjectorOutputAsync"/> for fire-and-forget callers: never throws.</summary>
+    /// <summary>
+    /// <see cref="ApplyProjectorOutputAsync"/> for fire-and-forget callers: never throws. If the output could not
+    /// be placed, automatic recovery tries again: the window sometimes turns out not to be on the projector
+    /// after placement (seen at startup on 2026-12-20 and 2026-12-23), and a second try works.
+    /// </summary>
     private async Task ApplyProjectorOutputSafeAsync(string reason, MonitorAsk ask, bool forceStatus)
     {
         try
         {
-            await ApplyProjectorOutputAsync(reason, ask, forceStatus, CancellationToken.None);
+            var outcome = await ApplyProjectorOutputAsync(reason, ask, forceStatus, CancellationToken.None);
+            if (outcome == DisplayRecoveryOutcome.Failed && _outputWanted && !_isClosing)
+                _displayRecovery?.NotifyDisplayChanged($"{reason} failed, trying again");
         }
         catch (Exception ex)
         {
