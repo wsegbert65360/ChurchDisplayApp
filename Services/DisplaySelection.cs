@@ -195,6 +195,22 @@ public static class DisplaySelection
         return dy < 0 ? "above this screen" : "below this screen";
     }
 
+    /// <summary>Resolution and primary status for the monitor picker, e.g. "1920 × 1080 · Windows main display".</summary>
+    public static string MonitorDetails(MonitorService.MonitorBounds monitor) =>
+        monitor.IsPrimary ? $"{monitor.Width} × {monitor.Height} · Windows main display" : $"{monitor.Width} × {monitor.Height}";
+
+    /// <summary>
+    /// The number Windows uses in the device name (\\.\DISPLAY2 → 2), or null when there is none.
+    /// Shown only as a hint: Windows Settings may number screens differently.
+    /// </summary>
+    public static int? WindowsDisplayNumber(string? deviceName)
+    {
+        if (string.IsNullOrEmpty(deviceName)) return null;
+        var i = deviceName.Length;
+        while (i > 0 && char.IsDigit(deviceName[i - 1])) i--;
+        return i < deviceName.Length && int.TryParse(deviceName.AsSpan(i), out var n) ? n : null;
+    }
+
     /// <summary>"Left" or "Right" for the legacy setting, from the projector's position against the operator's screen.</summary>
     public static string LegacySide(MonitorService.MonitorBounds projector, IReadOnlyList<MonitorService.MonitorBounds> monitors)
     {

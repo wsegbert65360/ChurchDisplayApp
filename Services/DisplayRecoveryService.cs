@@ -122,8 +122,9 @@ public sealed class DisplayRecoveryService : IDisposable
     {
         lock (_gate)
         {
+            // Cancel only. The superseded run may still be waiting on this token, and disposing it under a
+            // waiter throws ObjectDisposedException. A plain CancellationTokenSource needs no disposal.
             _pending?.Cancel();
-            _pending?.Dispose();
             _pending = null;
         }
     }
@@ -133,8 +134,7 @@ public sealed class DisplayRecoveryService : IDisposable
         lock (_gate)
         {
             if (_disposed) return null;
-            _pending?.Cancel();
-            _pending?.Dispose();
+            _pending?.Cancel(); // not disposed: see CancelPending
             _pending = new CancellationTokenSource();
             return _pending.Token;
         }
@@ -205,8 +205,7 @@ public sealed class DisplayRecoveryService : IDisposable
         {
             if (_disposed) return;
             _disposed = true;
-            _pending?.Cancel();
-            _pending?.Dispose();
+            _pending?.Cancel(); // not disposed: an in-flight run may still be waiting on it
             _pending = null;
         }
 

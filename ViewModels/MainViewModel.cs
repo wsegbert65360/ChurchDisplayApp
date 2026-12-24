@@ -32,14 +32,15 @@ public class MainViewModel : BaseViewModel
         
         _playlistFontSize = _settings.PlaylistFontSize;
 
-        // Commands
-        PlayCommand = new RelayCommand(_ => PlaySelected());
-        StopCommand = new RelayCommand(_ => Stop());
+        // Commands. Play, Stop, Blank, Next and Previous (from the desktop or the remote) first announce
+        // themselves so anything they supersede, such as a pending or playing Amen, can be cancelled.
+        PlayCommand = new RelayCommand(_ => { OnTransportCommand(); PlaySelected(); });
+        StopCommand = new RelayCommand(_ => { OnTransportCommand(); Stop(); });
         PauseCommand = new RelayCommand(_ => Pause());
-        TogglePlayPauseCommand = new RelayCommand(_ => TogglePlayPause());
-        BlankCommand = new RelayCommand(_ => Blank());
-        NextCommand = new RelayCommand(_ => Next());
-        PreviousCommand = new RelayCommand(_ => Previous());
+        TogglePlayPauseCommand = new RelayCommand(_ => { if (!IsPlaying) OnTransportCommand(); TogglePlayPause(); });
+        BlankCommand = new RelayCommand(_ => { OnTransportCommand(); Blank(); });
+        NextCommand = new RelayCommand(_ => { OnTransportCommand(); Next(); });
+        PreviousCommand = new RelayCommand(_ => { OnTransportCommand(); Previous(); });
         ToggleFullscreenCommand = new RelayCommand(_ => ToggleFullscreen());
         ExitFullscreenCommand = new RelayCommand(_ => ExitFullscreen());
         
@@ -55,6 +56,40 @@ public class MainViewModel : BaseViewModel
             if (_currentlyLoadedItem != null && !_playlistManager.Items.Contains(_currentlyLoadedItem))
                 Stop();
         };
+    }
+
+    /// <summary>
+    /// Raised before Play, Stop, Blank, Next or Previous runs, whether from the desktop or the remote.
+    /// Not raised when playback stops by itself (end of media, error, item removed).
+    /// </summary>
+    public event EventHandler? TransportCommandIssued;
+
+    /// <summary>
+    /// Raised with an operator-facing message when playback could not start, resume or continue.
+    /// The ViewModel has already returned to an accurate idle state when this is raised.
+    /// </summary>
+    public event EventHandler<string>? PlaybackFailed;
+
+    private void OnTransportCommand() => TransportCommandIssued?.Invoke(this, EventArgs.Empty);
+
+    private void ReportPlaybackFailure(string message)
+    {
+        Serilog.Log.Warning("Playback failure reported to operator: {Message}", message);
+        _lastFailureMessage = message;
+        PlaybackFailed?.Invoke(this, message);
+    }
+
+    /// <summary>The live output finished the current media.</summary>
+    public void HandleMediaEnded() => Stop();
+
+    /// <summary>The live output reported an error after the media had been accepted (damaged file, codec).</summary>
+    public void HandleMediaError()
+    {
+        var name = _currentlyLoadedItem?.FileName;
+        Stop();
+        ReportPlaybackFailure(name == null
+            ? "Playback stopped because the media could not be played."
+            : $"Playback of '{name}' stopped: the file could not be played. It may be damaged, still copying, or in an unsupported format.");
     }
 
     public ObservableCollection<PlaylistItem> PlaylistItems => _playlistManager.Items;
@@ -264,7 +299,24 @@ public class MainViewModel : BaseViewModel
         OnPropertyChanged(nameof(VolumePercentage));
     }
 
-    private void PlaySelected()
+    /// <summary>
+    /// Play from the phone remote: same as the Play button, but never opens a dialog on the computer, and says
+    /// whether playback really started. Cancels a pending Amen like any other Play.
+    /// </summary>
+    /// <param name="failure">Why it did not start, for the phone; null on success.</param>
+    public bool PlayFromRemote(out string? failure)
+    {
+        OnTransportCommand();
+        _lastFailureMessage = null;
+        var started = PlaySelected(showDialogs: false);
+        failure = started ? null : (_lastFailureMessage ?? "Playback did not start.");
+        return started;
+    }
+
+    private string? _lastFailureMessage;
+
+    /// <returns>True when the selected item is playing (started or resumed) afterwards.</returns>
+    private bool PlaySelected(bool showDialogs = true)
     {
         if (SelectedItem == null)
         {
@@ -274,9 +326,14 @@ public class MainViewModel : BaseViewModel
             }
             else
             {
-                var firstPlayable = PlaylistItems.FirstOrDefault(item => File.Exists(item.FullPath));
+                var firstPlayable = PlaylistItems.FirstOrDefault(item => FileProbe.Exists(item.FullPath));
                 if (firstPlayable == null)
-                    return;
+                {
+                    _lastFailureMessage = PlaylistItems.Count == 0
+                        ? "The playlist is empty."
+                        : "None of the playlist files are available right now.";
+                    return false;
+                }
                 SelectedItem = firstPlayable;
             }
         }
@@ -297,43 +354,73 @@ public class MainViewModel : BaseViewModel
                 CurrentMediaTitle = SelectedItem.FileName;
                 IsPlaying = true;
                 IsBlanked = false;
+                return true;
+            }
+
+            var name = SelectedItem.FileName;
+            ReconcilePlaybackStopped("Resume failed");
+            ReportPlaybackFailure($"Couldn't resume '{name}'. Press Play to start it again from the beginning, or choose another item.");
+            return false;
+        }
+
+        if (!FileProbe.Exists(SelectedItem.FullPath)) // time-limited: an offline network drive cannot freeze the controls
+        {
+            // Playback is left as it was: whatever is showing keeps showing.
+            var message = $"Cannot play '{SelectedItem.FileName}'. The file is missing or the drive is disconnected.";
+            if (showDialogs)
+            {
+                _lastFailureMessage = message;
+                MessageBox.Show(message, "File Not Found", MessageBoxButton.OK, MessageBoxImage.Warning);
             }
             else
             {
-                ReconcilePlaybackStopped("Resume failed");
+                ReportPlaybackFailure(message); // status bar on the computer, no blocking dialog
             }
-            return;
+            return false;
         }
 
-        if (!File.Exists(SelectedItem.FullPath))
-        {
-            MessageBox.Show(
-                $"Cannot play '{SelectedItem.FileName}'. The file is missing or the drive is disconnected.",
-                "File Not Found",
-                MessageBoxButton.OK,
-                MessageBoxImage.Warning);
-            return;
-        }
-
+        var fileName = SelectedItem.FileName;
         try
         {
             if (!_mediaControlService.PlayMedia(SelectedItem.FullPath, SelectedItem.Volume))
             {
                 ReconcilePlaybackStopped("PlayMedia failed");
-                return;
+                ReportPlaybackFailure(!_mediaControlService.IsPlayerAvailable && !MediaConstants.IsImage(SelectedItem.FullPath)
+                    ? $"Couldn't play '{fileName}': the video and audio player is not available. Restart ChurchDisplayApp; if this continues, reinstall it."
+                    : $"Couldn't start '{fileName}'. The file may be damaged or in an unsupported format. Check the file, or choose another item.");
+                return false;
             }
+        }
+        catch (FileNotFoundException ex)
+        {
+            Serilog.Log.Error(ex, "Selected item disappeared before it could start: {FileName}", fileName);
+            ReconcilePlaybackStopped("PlayMedia file missing");
+            ReportPlaybackFailure($"Couldn't play '{fileName}'. The file is missing or its drive is disconnected. Reconnect the drive, then press Play.");
+            return false;
         }
         catch (Exception ex)
         {
-            Serilog.Log.Error(ex, "Failed to play selected item {FileName}", SelectedItem.FileName);
+            Serilog.Log.Error(ex, "Failed to play selected item {FileName}", fileName);
             ReconcilePlaybackStopped("PlayMedia exception");
-            return;
+            ReportPlaybackFailure($"Couldn't start '{fileName}': {ex.Message}");
+            return false;
         }
 
+        // New media: the previous item's position and length must not linger until the first update.
+        ResetProgressDisplay();
         SetNowPlayingItem(SelectedItem);
         CurrentMediaTitle = SelectedItem.FileName;
         IsPlaying = true;
         IsBlanked = false;
+        return true;
+    }
+
+    /// <summary>Clears the progress slider, elapsed time and duration. Not used on pause/resume.</summary>
+    private void ResetProgressDisplay()
+    {
+        Progress = 0;
+        CurrentTimeStr = "00:00";
+        DurationStr = "00:00";
     }
 
     private void Stop()
@@ -351,9 +438,7 @@ public class MainViewModel : BaseViewModel
         IsBlanked = false;
         ClearNowPlayingItem(reason);
         CurrentMediaTitle = "Idle";
-        CurrentTimeStr = "00:00";
-        DurationStr = "00:00";
-        Progress = 0;
+        ResetProgressDisplay();
     }
 
     private void Pause()
@@ -401,7 +486,7 @@ public class MainViewModel : BaseViewModel
 
         for (int i = start + direction; i >= 0 && i < PlaylistItems.Count; i += direction)
         {
-            if (!File.Exists(PlaylistItems[i].FullPath))
+            if (!FileProbe.Exists(PlaylistItems[i].FullPath))
                 continue;
 
             SelectedItem = PlaylistItems[i];
@@ -426,9 +511,14 @@ public class MainViewModel : BaseViewModel
         {
             if (IsScrubbing) return;
 
-            if (_currentlyLoadedItem != null)
+            if (_currentlyLoadedItem != null && MediaConstants.IsImage(_currentlyLoadedItem.FullPath))
             {
-                if (!IsPlaying) return;
+                // A still image has no timeline (the player's length may still describe the previous video).
+                ResetProgressDisplay();
+            }
+            else if (_currentlyLoadedItem != null)
+            {
+                if (!IsPlaying) return; // paused: keep the position shown
 
                 var info = _mediaControlService.GetProgress();
                 if (info != null && info.Duration.TotalSeconds > 0)
@@ -440,9 +530,7 @@ public class MainViewModel : BaseViewModel
             }
             else
             {
-                CurrentTimeStr = "00:00";
-                DurationStr = "00:00";
-                Progress = 0;
+                ResetProgressDisplay();
             }
         }
         catch (Exception ex)

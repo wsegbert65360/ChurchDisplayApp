@@ -14,8 +14,11 @@ namespace ChurchDisplayApp.Interfaces
         /// <summary>Moves to the previous item in the playlist.</summary>
         void Previous();
 
-        /// <summary>Starts or resumes media playback.</summary>
-        void Play();
+        /// <summary>
+        /// Starts or resumes media playback and reports whether it really started. Never shows a dialog on the
+        /// computer: failures go to the operator's status bar and back to the caller.
+        /// </summary>
+        RemotePlayOutcome Play();
 
         /// <summary>Pauses media playback.</summary>
         void Pause();
@@ -37,9 +40,10 @@ namespace ChurchDisplayApp.Interfaces
         
         /// <summary>
         /// Plays a specific item in the playlist by index. When <paramref name="expectedPlaylistVersion"/> is given
-        /// and the playlist has changed since then, nothing is played.
+        /// and the playlist has changed since then, nothing is played. A missing file is reported without
+        /// changing playback. Never shows a dialog on the computer.
         /// </summary>
-        RemotePlayResult PlayIndex(int index, int? expectedPlaylistVersion = null);
+        RemotePlayOutcome PlayIndex(int index, int? expectedPlaylistVersion = null);
         
         /// <summary>Gets the current status of the display and playback.</summary>
         RemoteStatus GetStatus();

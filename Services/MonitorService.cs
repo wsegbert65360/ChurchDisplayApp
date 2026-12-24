@@ -34,6 +34,9 @@ public class MonitorService
     [DllImport("user32.dll")]
     private static extern IntPtr MonitorFromPoint(Point32 pt, uint flags);
 
+    [DllImport("user32.dll")]
+    private static extern uint GetDpiForWindow(IntPtr hWnd);
+
     private const uint MONITOR_DEFAULTTONULL = 0;
     private const uint MONITOR_DEFAULTTONEAREST = 2;
     private const uint SWP_NOZORDER = 0x0004;
@@ -228,21 +231,73 @@ public class MonitorService
     }
 
     /// <summary>
-    /// Moves a window that is not yet visible onto <paramref name="monitor"/>, so that showing it does not
-    /// flash it on the operator's screen. Does not maximize.
+    /// Moves a window that is not yet visible onto <paramref name="monitor"/> and checks, still hidden, that its
+    /// physical bounds are on that monitor and clear of the operator's screen. The caller shows the window only
+    /// when this succeeds, so a failed move can never flash the output over the controls. Does not maximize.
     /// </summary>
-    public void PreMoveHiddenWindow(Window window, MonitorBounds monitor)
+    public PlacementResult PreMoveHiddenWindow(Window window, MonitorBounds monitor, MonitorBounds? operatorMonitor = null)
     {
         try
         {
             window.WindowStartupLocation = WindowStartupLocation.Manual;
             var hwnd = new WindowInteropHelper(window).EnsureHandle();
-            SetWindowPos(hwnd, IntPtr.Zero, monitor.Left, monitor.Top, monitor.Width, monitor.Height,
-                SWP_NOZORDER | SWP_NOACTIVATE);
+            // A window hidden while maximized would otherwise keep its old maximized rectangle; the caller
+            // maximizes again on the projector after showing it.
+            window.WindowState = WindowState.Normal;
+            // Twice, as in PositionWindowOnMonitor: the first move can trigger a DPI resize on mixed scaling.
+            for (var pass = 0; pass < 2; pass++)
+            {
+                if (!SetWindowPos(hwnd, IntPtr.Zero, monitor.Left, monitor.Top, monitor.Width, monitor.Height,
+                        SWP_NOZORDER | SWP_NOACTIVATE))
+                {
+                    Log.Warning("SetWindowPos failed (error {Error}) pre-positioning the hidden live window on {Monitor}",
+                        Marshal.GetLastWin32Error(), monitor);
+                }
+            }
+
+            var check = VerifyPlacement(window, monitor, operatorMonitor);
+            if (!check.Success)
+                Log.Warning("Hidden live window failed its pre-show check: {Message}", check.Message);
+            return check;
         }
         catch (Exception ex)
         {
             Log.Warning(ex, "Could not pre-position the hidden live window");
+            return PlacementResult.Fail($"Could not pre-position the output: {ex.Message}");
+        }
+    }
+
+    /// <summary>
+    /// Places a normal (not maximized) window in the bottom-right corner of <paramref name="monitor"/>,
+    /// working in physical pixels. Sizes and margins are in DIPs at the monitor's own scale.
+    /// Moves twice: the first move can change the window's DPI, the second uses the monitor's real scale.
+    /// </summary>
+    public void PlaceInMonitorCorner(Window window, MonitorBounds monitor,
+        double widthDip, double heightDip, double rightMarginDip, double bottomMarginDip)
+    {
+        try
+        {
+            window.WindowStartupLocation = WindowStartupLocation.Manual;
+            var hwnd = new WindowInteropHelper(window).EnsureHandle();
+            for (var pass = 0; pass < 2; pass++)
+            {
+                uint dpi = 0;
+                try { dpi = GetDpiForWindow(hwnd); } catch (EntryPointNotFoundException) { }
+                var scale = dpi > 0 ? dpi / 96.0 : 1.0;
+
+                var w = (int)Math.Round(widthDip * scale);
+                var h = (int)Math.Round(heightDip * scale);
+                var x = monitor.Right - w - (int)Math.Round(rightMarginDip * scale);
+                var y = monitor.Bottom - h - (int)Math.Round(bottomMarginDip * scale);
+                if (x < monitor.Left) x = monitor.Left;
+                if (y < monitor.Top) y = monitor.Top;
+
+                SetWindowPos(hwnd, IntPtr.Zero, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
+            }
+        }
+        catch (Exception ex)
+        {
+            Log.Warning(ex, "Could not place the test window on {Monitor}", monitor);
         }
     }
 

@@ -123,17 +123,28 @@ namespace ChurchDisplayApp.Services
             try { _waveOut?.Stop(); } catch { }
         }
 
-        public async Task ExecuteResolveAsync(float volume = 1.0f)
+        /// <summary>
+        /// Plays the Amen. Only one plays at a time. A request whose <paramref name="requestToken"/> is cancelled
+        /// (superseded or cancelled by the operator) stops at once, or never starts.
+        /// </summary>
+        public async Task ExecuteResolveAsync(float volume = 1.0f, CancellationToken requestToken = default)
         {
-            if (_disposed) return;
+            if (_disposed || requestToken.IsCancellationRequested) return;
 
             try
             {
-                if (!await _semaphore.WaitAsync(0))
+                // An earlier Amen that was just cancelled may still be unwinding; give it a moment rather than
+                // dropping this request. Overlap is still impossible: only the semaphore holder plays.
+                if (!await _semaphore.WaitAsync(TimeSpan.FromSeconds(1), requestToken))
                 {
                     Log.Information("Amen resolve already in progress, skipping");
                     return;
                 }
+            }
+            catch (OperationCanceledException)
+            {
+                Log.Information("Amen request superseded before it started");
+                return;
             }
             catch (ObjectDisposedException)
             {
@@ -151,7 +162,8 @@ namespace ChurchDisplayApp.Services
 
                 try { _cts.Cancel(); } catch (ObjectDisposedException) { }
                 try { _cts.Dispose(); } catch (ObjectDisposedException) { }
-                _cts = new CancellationTokenSource();
+                // Linked: Cancel() and the caller's request token both stop this run.
+                _cts = CancellationTokenSource.CreateLinkedTokenSource(requestToken);
                 token = _cts.Token;
             }
 
@@ -159,6 +171,9 @@ namespace ChurchDisplayApp.Services
             {
                 Initialize();
                 if (_synth == null || _waveOut == null) return;
+
+                // Loading the SoundFont can take a while; the operator may have moved on meanwhile.
+                token.ThrowIfCancellationRequested();
 
                 _waveOut.Volume = Math.Clamp(volume, 0.0f, 1.0f);
                 _waveOut.Play();

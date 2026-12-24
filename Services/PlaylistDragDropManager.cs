@@ -12,23 +12,36 @@ namespace ChurchDisplayApp.Services
         private readonly ListBox _playlistListBox;
         private readonly PlaylistManager _playlistManager;
         private readonly Action _onPlaylistChanged;
+        // Checks dropped files off the UI thread, adds the usable ones at the index and reports skipped ones.
+        private readonly Func<IReadOnlyList<string>, int?, Task>? _addCheckedFiles;
         private Point _dragStartPoint;
 
-        public PlaylistDragDropManager(ListBox playlistListBox, PlaylistManager playlistManager, Action onPlaylistChanged)
+        public PlaylistDragDropManager(ListBox playlistListBox, PlaylistManager playlistManager, Action onPlaylistChanged,
+            Func<IReadOnlyList<string>, int?, Task>? addCheckedFiles = null)
         {
             _playlistListBox = playlistListBox;
             _playlistManager = playlistManager;
             _onPlaylistChanged = onPlaylistChanged;
+            _addCheckedFiles = addCheckedFiles;
         }
 
-        public void HandlePlaylistDrop(object sender, DragEventArgs e)
+        public async void HandlePlaylistDrop(object sender, DragEventArgs e)
         {
             if (e.Data.GetDataPresent(DataFormats.FileDrop))
             {
                 string[] files = (string[])e.Data.GetData(DataFormats.FileDrop);
-                _playlistManager.AddFiles(files);
-                _onPlaylistChanged?.Invoke();
+                await AddDroppedFilesAsync(files, insertAt: null);
             }
+        }
+
+        private async Task AddDroppedFilesAsync(string[] files, int? insertAt)
+        {
+            if (_addCheckedFiles != null)
+                await _addCheckedFiles(files, insertAt);
+            else
+                _playlistManager.AddCheckedFiles(PlaylistManager.CheckFiles(files).Accepted,
+                    AppSettings.Current.DefaultServiceVolume, insertAt);
+            _onPlaylistChanged?.Invoke();
         }
 
         public void HandleListBoxDragOver(object sender, DragEventArgs e)
@@ -72,7 +85,7 @@ namespace ChurchDisplayApp.Services
             }
         }
 
-        public void HandleListBoxDrop(object sender, DragEventArgs e)
+        public async void HandleListBoxDrop(object sender, DragEventArgs e)
         {
             try
             {
@@ -95,21 +108,10 @@ namespace ChurchDisplayApp.Services
                 else if (e.Data.GetDataPresent(DataFormats.FileDrop))
                 {
                     var files = (string[])e.Data.GetData(DataFormats.FileDrop);
+                    e.Handled = true; // before the await: the drop is ours whatever happens next
                     if (files != null && files.Length > 0)
-                    {
-                        int insertIndex = dropIndex;
-                        foreach (var file in files)
-                        {
-                            if (_playlistManager.ValidateFile(file))
-                            {
-                                var item = new PlaylistItem(file, AppSettings.Current.DefaultServiceVolume);
-                                _playlistManager.Items.Insert(insertIndex, item);
-                                insertIndex++;
-                            }
-                        }
-                        _playlistListBox.SelectedIndex = Math.Min(insertIndex - 1, _playlistManager.Items.Count - 1);
-                        _onPlaylistChanged?.Invoke();
-                    }
+                        await AddDroppedFilesAsync(files, dropIndex);
+                    return;
                 }
                 e.Handled = true;
             }

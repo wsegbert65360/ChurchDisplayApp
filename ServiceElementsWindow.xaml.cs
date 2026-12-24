@@ -18,6 +18,10 @@ public partial class ServiceElementsWindow : Window
     // Tracks the per-slot UI row containers keyed by slot Id, so we can
     // refresh a single row without rebuilding the whole list.
     private readonly Dictionary<string, Grid> _slotRows = new();
+    // Each slot's volume slider and label, so a change to the default can update inheriting slots.
+    private readonly Dictionary<string, (Slider Slider, TextBlock Label)> _volumeSliders = new();
+    // True while the window itself sets slider values; slider events then are not operator overrides.
+    private bool _syncingVolumeSliders;
 
     // Asked before the playlist is replaced; returns false if the operator cancelled saving/discarding.
     private readonly Func<bool>? _confirmDiscard;
@@ -39,8 +43,12 @@ public partial class ServiceElementsWindow : Window
             ?? throw new ArgumentNullException(nameof(playlistManager));
         _confirmDiscard = confirmDiscard;
 
-        ValidateStickyFiles();  // Check stored paths before building UI
-        BuildSlotList();
+        ValidateStickyFiles();  // Forget files of slots without Remember
+        BuildSlotList();        // shows "Checking…" until the background check below answers
+        _ = RefreshSlotStatesAsync();
+
+        // A drive plugged in or removed while another window had focus shows as soon as this one is used.
+        Activated += (s, e) => _ = RefreshSlotStatesAsync();
 
         // Load persisted default volume
         DefaultVolumeSlider.Value = _settings.DefaultServiceVolume;
@@ -49,37 +57,51 @@ public partial class ServiceElementsWindow : Window
 
     // ── Sticky file validation ─────────────────────────────────────────────────
     /// <summary>
-    /// For every slot: if IsSticky=false, clear the path.
-    /// If IsSticky=true but the file no longer exists, show red (handled in BuildSlotRow)
-    /// and clear the path so it won't be used.
+    /// Slots without Remember start empty. Remembered files are kept even when their drive is offline: they
+    /// show as unavailable (Add disabled) and come back by themselves when the drive does. Only the operator
+    /// forgets a remembered file (Clear, or unticking Remember).
     /// </summary>
     private void ValidateStickyFiles()
     {
-        bool changed = false;
-
-        foreach (var slot in _settings.ServiceSlots)
-        {
-            if (!slot.IsSticky)
-            {
-                // Non-sticky slots always start fresh
-                if (!string.IsNullOrEmpty(slot.FilePath))
-                {
-                    slot.FilePath = null;
-                    changed = true;
-                }
-            }
-            else if (!string.IsNullOrEmpty(slot.FilePath) && !File.Exists(slot.FilePath))
-            {
-                // Sticky but file is gone — clear it (UI will show red briefly then rebuild)
-                slot.FilePath = null;
-                changed = true;
-                Serilog.Log.Warning("Sticky file for slot '{Slot}' not found — cleared.", slot.DisplayName);
-            }
-        }
-
-        if (changed)
+        if (ServiceSlotFiles.ForgetUnrememberedFiles(_settings.ServiceSlots))
             _settings.Save();
     }
+
+    // Last known state of each slot's file (by slot id). Missing = not checked yet ("Checking…").
+    private readonly Dictionary<string, SlotFileState> _slotStates = new();
+    private int _slotCheckGeneration;
+
+    /// <summary>
+    /// Checks every slot's file in the background (time-limited, so an offline network drive cannot freeze
+    /// this window), then updates the rows. Returns the states it found.
+    /// </summary>
+    private async Task<Dictionary<string, SlotFileState>> RefreshSlotStatesAsync()
+    {
+        var generation = ++_slotCheckGeneration;
+        var slots = _settings.ServiceSlots.Select(s => (Slot: s, Path: s.FilePath)).ToList();
+        var states = await Task.Run(() => slots.ToDictionary(
+            x => x.Slot.Id,
+            x => ServiceSlotFiles.GetState(new ServiceSlot { FilePath = x.Path }, p => FileProbe.Exists(p))));
+
+        // A newer check (or a file chosen meanwhile) wins; only apply results for paths that are unchanged.
+        if (generation == _slotCheckGeneration)
+        {
+            foreach (var (slot, path) in slots)
+            {
+                if (slot.FilePath != path || !states.TryGetValue(slot.Id, out var state)) continue;
+                if (state == SlotFileState.Unavailable && _slotStates.GetValueOrDefault(slot.Id) != SlotFileState.Unavailable)
+                    Serilog.Log.Warning("Remembered file for slot '{Slot}' is not available ({Path}); kept.",
+                        slot.DisplayName, slot.FilePath);
+                _slotStates[slot.Id] = state;
+                RefreshSlotRow(slot);
+            }
+        }
+        return states;
+    }
+
+    private SlotFileState? KnownState(ServiceSlot slot) =>
+        string.IsNullOrEmpty(slot.FilePath) ? SlotFileState.NoFile
+        : _slotStates.TryGetValue(slot.Id, out var s) ? s : null;
 
     // ── Slot list UI ───────────────────────────────────────────────────────────
     /// <summary>
@@ -89,6 +111,7 @@ public partial class ServiceElementsWindow : Window
     private void BuildSlotList()
     {
         _slotRows.Clear();
+        _volumeSliders.Clear();
         var panel = new StackPanel();
 
         foreach (var slot in _settings.ServiceSlots)
@@ -169,14 +192,14 @@ public partial class ServiceElementsWindow : Window
             MinWidth = 0,
             Margin = new Thickness(2, 0, 2, 0),
             Tag = slot.Id,
-            IsEnabled = !string.IsNullOrEmpty(slot.FilePath) && File.Exists(slot.FilePath),
+            IsEnabled = KnownState(slot) == SlotFileState.Available, // set once the background check answers
             ToolTip = "Add this file to the playlist"
         };
         useBtn.Click += UseSlot_Click;
         Grid.SetColumn(useBtn, 4);
 
         // Col 5: Per-slot volume control
-        var effectiveVol = slot.DefaultVolume >= 0 ? slot.DefaultVolume : _settings.DefaultServiceVolume;
+        var effectiveVol = ServiceSlotVolumes.Effective(slot, _settings.DefaultServiceVolume);
         var volPanel = new StackPanel
         {
             Orientation = Orientation.Horizontal,
@@ -206,17 +229,20 @@ public partial class ServiceElementsWindow : Window
         {
             var pct = Math.Clamp(e.NewValue, 0.0, 1.0);
             if (volLabel != null) volLabel.Text = $"{(int)(pct * 100)}%";
-            slot.DefaultVolume = pct;
+            // Only the operator moving this slider creates an override, never the window showing a value.
+            if (_syncingVolumeSliders) return;
+            ServiceSlotVolumes.SetOverride(slot, pct);
             _settings.Save();
         };
 
         var resetVolumeItem = new MenuItem { Header = "Use default volume" };
         resetVolumeItem.Click += (s, e) =>
         {
-            volSlider.Value = _settings.DefaultServiceVolume; // fires ValueChanged, which stores an override...
-            slot.DefaultVolume = -1.0;                        // ...so clear it again
+            ServiceSlotVolumes.ResetToDefault(slot);
             _settings.Save();
+            ShowSlotVolume(slot);
         };
+        _volumeSliders[slot.Id] = (volSlider, volLabel);
         volSlider.ContextMenu = new ContextMenu { Items = { resetVolumeItem } };
 
         volPanel.Children.Add(volSlider);
@@ -260,14 +286,14 @@ public partial class ServiceElementsWindow : Window
             Tag = slot.Id + "_label"
         };
 
-        ApplyFileLabelState(label, slot);
+        ApplyFileLabelState(label, slot, KnownState(slot));
         return label;
     }
 
     /// <summary>
     /// Updates the visual state of a file label based on whether a file is assigned and exists.
     /// </summary>
-    private static void ApplyFileLabelState(TextBlock label, ServiceSlot slot)
+    private static void ApplyFileLabelState(TextBlock label, ServiceSlot slot, SlotFileState? state)
     {
         if (string.IsNullOrEmpty(slot.FilePath))
         {
@@ -276,12 +302,20 @@ public partial class ServiceElementsWindow : Window
             label.FontStyle  = FontStyles.Italic;
             label.ToolTip    = null;
         }
-        else if (!File.Exists(slot.FilePath))
+        else if (state == null)
         {
-            label.Text       = "⚠ File not found — cleared";
-            label.Foreground = Brushes.Red;
+            label.Text       = $"Checking… {Path.GetFileName(slot.FilePath)}";
+            label.Foreground = Brushes.Gray;
             label.FontStyle  = FontStyles.Italic;
             label.ToolTip    = slot.FilePath;
+        }
+        else if (state == SlotFileState.Unavailable)
+        {
+            label.Text       = $"⚠ Not available: {Path.GetFileName(slot.FilePath)}";
+            label.Foreground = Brushes.Red;
+            label.FontStyle  = FontStyles.Italic;
+            label.ToolTip    = $"{slot.FilePath}\nThe drive may be disconnected. The file is still remembered and " +
+                               "can be added once it is available again. Use Clear to forget it.";
         }
         else
         {
@@ -302,10 +336,10 @@ public partial class ServiceElementsWindow : Window
         foreach (var child in row.Children)
         {
             if (child is TextBlock tb && tb.Tag is string tag && tag == slot.Id + "_label")
-                ApplyFileLabelState(tb, slot);
+                ApplyFileLabelState(tb, slot, KnownState(slot));
 
             if (child is Button btn && btn.Tag is string btnTag && btnTag == slot.Id && btn.Content?.ToString() == "Add")
-                btn.IsEnabled = !string.IsNullOrEmpty(slot.FilePath) && File.Exists(slot.FilePath);
+                btn.IsEnabled = KnownState(slot) == SlotFileState.Available;
         }
     }
 
@@ -334,7 +368,9 @@ public partial class ServiceElementsWindow : Window
             _settings.LastMediaDirectory = slot.LastUsedFolder; // Also update global fallback
             _settings.Save();
 
+            _slotStates.Remove(slot.Id); // "Checking…" until the background check answers
             RefreshSlotRow(slot);
+            _ = RefreshSlotStatesAsync();
         }
     }
 
@@ -346,6 +382,7 @@ public partial class ServiceElementsWindow : Window
 
         slot.FilePath = null;
         _settings.Save();
+        _slotStates[slot.Id] = SlotFileState.NoFile;
         RefreshSlotRow(slot);
     }
 
@@ -358,26 +395,69 @@ public partial class ServiceElementsWindow : Window
         // Persist the default volume so it survives between sessions
         _settings.DefaultServiceVolume = clamped;
         _settings.Save();
+
+        // Every slot that follows the default shows (and will use) the new value; overrides stay as they are.
+        foreach (var slot in _settings.ServiceSlots.Where(ServiceSlotVolumes.IsInherited))
+            ShowSlotVolume(slot);
     }
 
-    private void UseSlot_Click(object sender, RoutedEventArgs e)
+    /// <summary>Shows a slot's effective volume on its slider without turning it into an override.</summary>
+    private void ShowSlotVolume(ServiceSlot slot)
+    {
+        if (!_volumeSliders.TryGetValue(slot.Id, out var controls)) return;
+        _syncingVolumeSliders = true;
+        try
+        {
+            var value = ServiceSlotVolumes.Effective(slot, _settings.DefaultServiceVolume);
+            controls.Slider.Value = value;
+            controls.Label.Text = $"{(int)(value * 100)}%";
+        }
+        finally
+        {
+            _syncingVolumeSliders = false;
+        }
+    }
+
+    private async void UseSlot_Click(object sender, RoutedEventArgs e)
     {
         if (sender is not Button btn || btn.Tag is not string id) return;
         var slot = GetSlot(id);
         if (slot == null) return;
 
-        if (string.IsNullOrEmpty(slot.FilePath) || !File.Exists(slot.FilePath))
+        if (string.IsNullOrEmpty(slot.FilePath))
         {
             MessageBox.Show($"No valid file assigned to '{slot.DisplayName}'.",
                 "No File", MessageBoxButton.OK, MessageBoxImage.Information);
             return;
         }
 
+        // Checked in the background: an offline network drive cannot freeze this window.
+        var path = slot.FilePath;
+        btn.IsEnabled = false;
+        var check = await PlaylistManager.CheckFilesAsync(new[] { path });
+        if (check.Accepted.Count == 0)
+        {
+            _slotStates[slot.Id] = SlotFileState.Unavailable;
+            RefreshSlotRow(slot);
+            SetStatus($"'{slot.DisplayName}' was not added: {check.Skipped[0].Reason}");
+            return;
+        }
+
         var volume = EffectiveVolume(slot);
-        var before = _playlistManager.Items.Count;
-        _playlistManager.AddFiles(new[] { slot.FilePath }, volume);
-        AddedCount += _playlistManager.Items.Count - before;
+        PrepareNewServiceIfEmptied();
+        AddedCount += _playlistManager.AddCheckedFiles(check.Accepted, volume);
+        RefreshSlotRow(slot);
         SetStatus($"Added '{slot.DisplayName}' at {(int)(volume * 100)}%");
+    }
+
+    /// <summary>
+    /// A saved playlist the operator emptied item by item is not the place for a new service: forget its file
+    /// so Save asks for a new name instead of overwriting it.
+    /// </summary>
+    private void PrepareNewServiceIfEmptied()
+    {
+        if (_playlistManager.StartNewIfEmptied())
+            Serilog.Log.Information("Service builder: the emptied saved playlist was set aside; the service is a new, untitled playlist");
     }
 
     private void RememberCheck_Changed(object sender, RoutedEventArgs e)
@@ -391,17 +471,70 @@ public partial class ServiceElementsWindow : Window
     }
 
     // ── Bottom bar button handlers ─────────────────────────────────────────────
-    private void MakeService_Click(object sender, RoutedEventArgs e)
+    private bool _makingService;
+
+    private async void MakeService_Click(object sender, RoutedEventArgs e)
     {
+        if (_makingService) return; // a second press while the files are being checked
+        _makingService = true;
+        try
+        {
+            await MakeServiceAsync();
+        }
+        finally
+        {
+            _makingService = false;
+        }
+    }
+
+    private async Task MakeServiceAsync()
+    {
+        // Every file is checked in the background, time-limited, so an offline drive cannot freeze the window.
+        SetStatus("Checking files…");
+        var states = await RefreshSlotStatesAsync();
+        if (!IsLoaded) return;
+
         var validSlots = _settings.ServiceSlots
-            .Where(s => !string.IsNullOrEmpty(s.FilePath) && File.Exists(s.FilePath))
+            .Where(s => states.GetValueOrDefault(s.Id) == SlotFileState.Available)
+            .ToList();
+        var unavailable = _settings.ServiceSlots
+            .Where(s => states.GetValueOrDefault(s.Id) == SlotFileState.Unavailable)
+            .Select(s => s.DisplayName)
             .ToList();
 
         if (validSlots.Count == 0)
         {
-            MessageBox.Show("No slots have valid files assigned. Please select files first.",
+            MessageBox.Show(unavailable.Count > 0
+                    ? "None of the assigned files are available right now. Reconnect the drive holding:\n" +
+                      string.Join("\n", unavailable)
+                    : "No slots have valid files assigned. Please select files first.",
                 "Nothing to Add", MessageBoxButton.OK, MessageBoxImage.Warning);
             return;
+        }
+
+        // Same validation as Add Files and drag-and-drop, done before anything is cleared, so a replacement that
+        // turns out to be unusable never empties the current playlist.
+        var check = await PlaylistManager.CheckFilesAsync(validSlots.Select(s => s.FilePath!));
+        if (!IsLoaded) return;
+        var accepted = new HashSet<string>(check.Accepted, StringComparer.OrdinalIgnoreCase);
+        validSlots = validSlots.Where(s => accepted.Contains(s.FilePath!)).ToList();
+        if (validSlots.Count == 0)
+        {
+            MessageBox.Show(this, PlaylistManager.DescribeAdd(0, check.Skipped) + "\n\nThe playlist was not changed.",
+                "Nothing to Add", MessageBoxButton.OK, MessageBoxImage.Warning);
+            return;
+        }
+        unavailable.AddRange(check.Skipped.Select(s =>
+            $"{_settings.ServiceSlots.FirstOrDefault(slot => slot.FilePath == s.Path)?.DisplayName ?? Path.GetFileName(s.Path)} ({s.Reason})"));
+
+        if (unavailable.Count > 0)
+        {
+            var go = MessageBox.Show(this,
+                "These slots' files cannot be used right now (not available or unsupported) and will be left out:\n" +
+                string.Join("\n", unavailable) + "\n\nContinue without them?",
+                "Some Files Not Available", MessageBoxButton.YesNo, MessageBoxImage.Warning);
+            if (go != MessageBoxResult.Yes)
+                return;
         }
 
         // Pressing this twice (or with a playlist already open) would otherwise duplicate everything.
@@ -428,11 +561,16 @@ public partial class ServiceElementsWindow : Window
                 _playlistManager.Clear();
             }
         }
+        else
+        {
+            // Building a service into a saved playlist that was emptied item by item: a new service, so the
+            // old file is forgotten and Save asks for a name (it must not overwrite that playlist).
+            PrepareNewServiceIfEmptied();
+        }
 
-        var countBefore = _playlistManager.Items.Count;
+        // Files were checked above; add them without touching the disk again on this thread.
         foreach (var slot in validSlots)
-            _playlistManager.AddFiles(new[] { slot.FilePath! }, EffectiveVolume(slot));
-        AddedCount += _playlistManager.Items.Count - countBefore;
+            AddedCount += _playlistManager.AddCheckedFiles(new[] { slot.FilePath! }, EffectiveVolume(slot));
 
         DialogResult = true;
         Close();
@@ -458,6 +596,7 @@ public partial class ServiceElementsWindow : Window
         {
             _settings.Save();
             BuildSlotList(); // Rebuild in case slots were added/removed/renamed
+            _ = RefreshSlotStatesAsync();
         }
     }
 
@@ -485,7 +624,5 @@ public partial class ServiceElementsWindow : Window
 
     /// <summary>Returns the slot's saved volume, falling back to the global slider if not set.</summary>
     private double EffectiveVolume(ServiceSlot slot) =>
-        slot.DefaultVolume >= 0
-            ? Math.Clamp(slot.DefaultVolume, 0.0, 1.0)
-            : Math.Clamp(DefaultVolumeSlider.Value, 0.0, 1.0);
+        ServiceSlotVolumes.Effective(slot, DefaultVolumeSlider.Value);
 }

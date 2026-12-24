@@ -74,6 +74,7 @@ public sealed class DisplayPowerService : IDisposable
             {
                 Log.Warning("SetThreadExecutionState({Mode}) failed (error {Error})",
                     keepAwake ? "keep awake" : "release", Marshal.GetLastWin32Error());
+                ForgetFailedRequest(keepAwake);
                 return;
             }
 
@@ -85,6 +86,21 @@ public sealed class DisplayPowerService : IDisposable
         catch (Exception ex)
         {
             Log.Warning(ex, "SetThreadExecutionState call failed");
+            ForgetFailedRequest(keepAwake);
+        }
+    }
+
+    /// <summary>
+    /// A request did not take effect: point <c>_wanted</c> back at the state Windows actually has, so the next
+    /// SetKeepAwake call (the status timer calls it every 500ms) queues the request again.
+    /// Leaves it alone if a newer request has already changed what is wanted.
+    /// </summary>
+    private void ForgetFailedRequest(bool keepAwake)
+    {
+        lock (_gate)
+        {
+            if (_wanted == keepAwake)
+                _wanted = IsKeepingAwake;
         }
     }
 

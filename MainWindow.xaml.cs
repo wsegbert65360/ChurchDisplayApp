@@ -57,6 +57,11 @@ public partial class MainWindow : Window, IDisplayController, IDisplayRecoveryHo
     private readonly SolidColorBrush _mediaPulseBrush = new SolidColorBrush(AppConstants.Colors.PulseLightBlue);
     private bool _isClosing = false;
     private Task? _amenTask;
+    // One Amen request at a time: a new Amen, or Play/Stop/Blank/Next/Previous, cancels the pending delay and
+    // the playing chord of any earlier request.
+    private readonly SupersedingRequestGate _amenRequests = new();
+    // Only the newest playlist open (or add) applies its result.
+    private readonly SupersedingRequestGate _playlistLoads = new();
 
     private const string BaseTitle = "Church Display Control";
     private DispatcherTimer? _statusTimer;
@@ -68,6 +73,8 @@ public partial class MainWindow : Window, IDisplayController, IDisplayRecoveryHo
 
     // A playlist the app was asked to open (double-clicked in File Explorer) before startup finished.
     private string? _pendingShellPlaylist;
+    // False until the startup crash-recovery offer has been answered; File Explorer requests wait for it.
+    private bool _startupRecoveryHandled;
     private bool _vlcInitFailed = false;
     private string? _vlcInitError;
 
@@ -104,6 +111,9 @@ public partial class MainWindow : Window, IDisplayController, IDisplayRecoveryHo
             Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
             AppConstants.Storage.AppDataFolderName,
             AppConstants.Storage.RecoveryFileName);
+        // A snapshot left by a crash is protected (not autosaved over, replaced or deleted) until the
+        // operator has restored or declined it.
+        _playlistManager.HoldExistingRecovery();
         _autosaveTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(30) };
         _autosaveTimer.Tick += (s, e) =>
         {
@@ -122,7 +132,8 @@ public partial class MainWindow : Window, IDisplayController, IDisplayRecoveryHo
         // This is a temporary placeholder until the real ViewModel is created.
         DataContext = new LoadingPlaceholderViewModel();
 
-        _playlistDragDropManager = new PlaylistDragDropManager(PlaylistListBox, _playlistManager, () => { });
+        _playlistDragDropManager = new PlaylistDragDropManager(PlaylistListBox, _playlistManager, () => { },
+            (files, index) => AddFilesCheckedAsync(files, index));
 
         // Live preview (safe before VLC is ready — it shows "Loading..." until the live window exists)
         _livePreview = new LivePreviewController(() => _liveWindow, PreviewImage, PreviewLabel, _displayState);
@@ -244,6 +255,20 @@ public partial class MainWindow : Window, IDisplayController, IDisplayRecoveryHo
                 _liveWindow = new LiveOutputWindow(_libVLC);
                 StartupProfiler.Instance.EndPhase("LiveOutputWindow");
 
+                // Without a media player nothing but images can play: do not report Ready. Release the window
+                // now (Retry releases LibVLC) so a retry starts from a clean state with one player.
+                if (!_liveWindow.IsPlayerAvailable)
+                {
+                    var reason = _liveWindow.PlayerInitError ?? "the player could not be created";
+                    var failed = _liveWindow;
+                    _liveWindow = null;
+                    failed.Dispose();
+                    try { failed.Close(); } catch (InvalidOperationException) { /* never shown */ }
+                    Log.Error("VLC media player could not be created: {Reason}", reason);
+                    ShowMediaEngineFailure($"The video and audio player could not be created.\n\n{reason}");
+                    return;
+                }
+
                 // Create MediaControlService and ViewModel
                 _mediaControlService = new MediaControlService(_liveWindow, _settings);
                 _mediaControlService.MediaStateChanged += (s, e) =>
@@ -257,12 +282,16 @@ public partial class MainWindow : Window, IDisplayController, IDisplayRecoveryHo
 
                 StartupProfiler.Instance.EndPhase("VlcInitialization");
 
+                // Operator actions from the desktop or the remote cancel a pending or playing Amen.
+                ViewModel.TransportCommandIssued += (s, e) => CancelAmen();
+                ViewModel.PlaybackFailed += (s, message) => ShowStatus(message, isError: true);
+
                 // Subscribe to playback lifecycle events
-                _liveWindow.MediaEnded += (s, e) => ViewModel.StopCommand.Execute(null);
+                _liveWindow.MediaEnded += (s, e) => ViewModel.HandleMediaEnded();
                 _liveWindow.MediaError += (s, e) =>
                 {
                     Log.Warning("Live output media error detected. Forcing ViewModel stop-state reconciliation.");
-                    ViewModel.StopCommand.Execute(null);
+                    ViewModel.HandleMediaError();
                 };
 
                 _liveWindow.StateChanged += LiveWindow_StateChanged;
@@ -325,14 +354,16 @@ public partial class MainWindow : Window, IDisplayController, IDisplayRecoveryHo
 
                 Dispatcher.BeginInvoke(DispatcherPriority.ApplicationIdle, new Action(() =>
                 {
-                    // A playlist opened from File Explorer takes priority over the recovery offer;
-                    // the recovery file is kept and offered on a later launch.
+                    // Unsaved work from a crash is dealt with first. A playlist opened from File Explorer is
+                    // remembered meanwhile and opened afterwards, through the usual save-changes prompt, so
+                    // it can never silently replace the recovered work.
+                    OfferPlaylistRecovery();
+                    _startupRecoveryHandled = true;
+
                     var pending = _pendingShellPlaylist;
                     _pendingShellPlaylist = null;
                     if (pending != null)
                         OpenPlaylistFromShell(pending);
-                    else
-                        OfferPlaylistRecovery();
                 }));
             });
         }
@@ -357,20 +388,31 @@ public partial class MainWindow : Window, IDisplayController, IDisplayRecoveryHo
                     return;
                 }
 
-                _vlcInitFailed = true;
-                _vlcInitError = ex.Message;
-
-                // Show error state in the loading overlay
-                LoadingStatusText.Text = $"Media engine failed to load.\n\n{ex.Message}\n\nCheck that the Microsoft Visual C++ Redistributable (x64) is installed.";
-
-                // Hide progress bar, show the pre-declared retry button
-                LoadingProgressBar.Visibility = Visibility.Collapsed;
-                LoadingRetryButton.Visibility = Visibility.Visible;
-
-                // Signal splash to close even on failure
-                InitializationComplete?.Invoke(this, EventArgs.Empty);
+                ShowMediaEngineFailure($"Media engine failed to load.\n\n{ex.Message}");
             });
         }
+    }
+
+    /// <summary>
+    /// Leaves the loading overlay in its failed state with Retry available. Never reports Ready.
+    /// Call on the UI thread.
+    /// </summary>
+    private void ShowMediaEngineFailure(string message)
+    {
+        _vlcReady = false;
+        _vlcInitFailed = true;
+        _vlcInitError = message;
+
+        // Show error state in the loading overlay
+        LoadingOverlay.Visibility = Visibility.Visible;
+        LoadingStatusText.Text = $"{message}\n\nCheck that the Microsoft Visual C++ Redistributable (x64) is installed, then press Retry.";
+
+        // Hide progress bar, show the pre-declared retry button
+        LoadingProgressBar.Visibility = Visibility.Collapsed;
+        LoadingRetryButton.Visibility = Visibility.Visible;
+
+        // Signal splash to close even on failure
+        InitializationComplete?.Invoke(this, EventArgs.Empty);
     }
 
     /// <summary>
@@ -421,9 +463,11 @@ public partial class MainWindow : Window, IDisplayController, IDisplayRecoveryHo
         var port = await _remoteControl.StartAsync();
         if (port is int activePort)
         {
-            var url = RemoteControlCoordinator.GetRemoteUrl(activePort);
-            RemoteUrlText.Text = url;
-            RemoteQrImage.Source = RemoteControlCoordinator.CreateQrImage(url);
+            _remotePort = activePort;
+            await RefreshRemoteAddressAsync();
+
+            // Wi-Fi reconnects, cable changes and VPNs change this PC's address; keep the QR code current.
+            System.Net.NetworkInformation.NetworkChange.NetworkAddressChanged += OnNetworkAddressChanged;
         }
         else
         {
@@ -436,6 +480,87 @@ public partial class MainWindow : Window, IDisplayController, IDisplayRecoveryHo
 
         StartupProfiler.Instance.EndPhase("KestrelStart");
         StartupProfiler.Instance.DumpSummary();
+    }
+
+    private int? _remotePort;
+    private string? _remoteHostChoice;          // address the operator picked; kept only while it exists
+    private DispatcherTimer? _networkChangeTimer;
+
+    private void OnNetworkAddressChanged(object? sender, EventArgs e)
+    {
+        // Raised on a background thread, often several times in a burst: wait for it to settle.
+        Dispatcher.BeginInvoke(() =>
+        {
+            if (_isClosing) return;
+            _networkChangeTimer ??= new DispatcherTimer { Interval = TimeSpan.FromSeconds(2) };
+            _networkChangeTimer.Stop();
+            _networkChangeTimer.Tick -= NetworkChangeTimer_Tick;
+            _networkChangeTimer.Tick += NetworkChangeTimer_Tick;
+            _networkChangeTimer.Start();
+        });
+    }
+
+    private async void NetworkChangeTimer_Tick(object? sender, EventArgs e)
+    {
+        _networkChangeTimer?.Stop();
+        if (_isClosing) return;
+        Log.Information("Network changed; refreshing the remote address");
+        await RefreshRemoteAddressAsync();
+    }
+
+    /// <summary>
+    /// Picks the address phones should use (best physical adapter, or the operator's choice while it is still
+    /// present), shows it with its QR code, offers the other plausible addresses on right-click, and checks
+    /// that this PC can reach its own remote there.
+    /// </summary>
+    private async Task RefreshRemoteAddressAsync()
+    {
+        if (_remotePort is not int port) return;
+
+        var ranked = await Task.Run(RemoteControlCoordinator.GetCandidateAddresses);
+        if (_remoteHostChoice != null && !ranked.Any(a => a.Address == _remoteHostChoice))
+            _remoteHostChoice = null; // that network is gone
+
+        var host = _remoteHostChoice ?? ranked.FirstOrDefault()?.Address ?? Environment.MachineName;
+        var url = RemoteControlCoordinator.BuildUrl(host, port);
+        RemoteUrlText.Text = url;
+        RemoteQrImage.Source = RemoteControlCoordinator.CreateQrImage(url);
+
+        // Right-click the QR code or address to choose another network (e.g. Ethernet vs Wi-Fi).
+        var choices = NetworkAddressRanker.PlausibleChoices(ranked);
+        var menu = new ContextMenu();
+        foreach (var choice in choices)
+        {
+            var item = new MenuItem
+            {
+                Header = $"{choice.Address}  ({choice.AdapterName})",
+                IsCheckable = true,
+                IsChecked = choice.Address == host
+            };
+            var address = choice.Address;
+            item.Click += async (s, a) =>
+            {
+                _remoteHostChoice = address;
+                await RefreshRemoteAddressAsync();
+            };
+            menu.Items.Add(item);
+        }
+        RemoteQrImage.ContextMenu = choices.Count > 1 ? menu : null;
+        RemoteUrlText.ContextMenu = RemoteQrImage.ContextMenu;
+
+        var reachable = await RemoteControlCoordinator.SelfCheckAsync(url);
+        if (RemoteUrlText.Text != url) return; // a newer refresh has taken over
+
+        var hint = choices.Count > 1 ? "\nRight-click to use a different network address." : "";
+        RemoteUrlText.ToolTip = reachable
+            ? $"Open this address on a phone on the same Wi-Fi.{hint}"
+            : $"This computer could not reach its own remote at {url}. The address may be wrong or blocked.{hint}";
+        if (reachable)
+            RemoteUrlText.ClearValue(TextBlock.ForegroundProperty); // back to the style's colour
+        else
+            RemoteUrlText.Foreground = Brushes.Firebrick;
+        if (!reachable)
+            Log.Warning("Remote self-check failed for {Url}", url);
     }
 
     /// <summary>
@@ -517,6 +642,8 @@ public partial class MainWindow : Window, IDisplayController, IDisplayRecoveryHo
             }
 
             // 2. Stop background services
+            System.Net.NetworkInformation.NetworkChange.NetworkAddressChanged -= OnNetworkAddressChanged;
+            _networkChangeTimer?.Stop();
             _livePreview.Stop();
             _progressUpdateTimer?.Stop();
             _displayRecovery?.Dispose(); // unsubscribes from system display/power events and cancels pending recovery
@@ -525,7 +652,8 @@ public partial class MainWindow : Window, IDisplayController, IDisplayRecoveryHo
             _displayPower?.Dispose();    // releases the keep-awake request so normal power management resumes
             _displayPower = null;
 
-            // 3. Cancel Amen Resolve if running
+            // 3. Cancel Amen Resolve if pending or running
+            _amenRequests.CancelAll();
             if (_amenTask != null)
             {
                 _amenResolveService?.Cancel();
@@ -604,7 +732,7 @@ public partial class MainWindow : Window, IDisplayController, IDisplayRecoveryHo
         }
     }
 
-    private void AddFiles_Click(object sender, RoutedEventArgs e)
+    private async void AddFiles_Click(object sender, RoutedEventArgs e)
     {
         var dlg = new OpenFileDialog
         {
@@ -616,15 +744,36 @@ public partial class MainWindow : Window, IDisplayController, IDisplayRecoveryHo
 
         if (dlg.ShowDialog() == true)
         {
-            _playlistManager.AddFiles(dlg.FileNames);
             _settings.LastMediaDirectory = Path.GetDirectoryName(dlg.FileNames[0]);
             _settings.Save();
-            
-            if (_playlistManager.Items.Count > 0)
-            {
-                PlaylistListBox.SelectedIndex = _playlistManager.Items.Count - 1;
-            }
+            await AddFilesCheckedAsync(dlg.FileNames, insertAt: null);
         }
+    }
+
+    /// <summary>
+    /// Adds files after checking them off the UI thread, then reports how many were really added and why
+    /// any were skipped. Shared by Add Files and drag-and-drop.
+    /// </summary>
+    private async Task AddFilesCheckedAsync(IReadOnlyList<string> files, int? insertAt)
+    {
+        FileCheckResult check;
+        try
+        {
+            check = await PlaylistManager.CheckFilesAsync(files);
+        }
+        catch (Exception ex)
+        {
+            Log.Warning(ex, "Could not check files to add");
+            ShowStatus("The files could not be checked, so nothing was added.", isError: true);
+            return;
+        }
+
+        // The list may have changed while the files were checked; AddCheckedFiles clamps the position.
+        var start = insertAt is int i ? Math.Clamp(i, 0, _playlistManager.Items.Count) : _playlistManager.Items.Count;
+        var added = _playlistManager.AddCheckedFiles(check.Accepted, _settings.DefaultServiceVolume, start);
+        if (added > 0)
+            PlaylistListBox.SelectedIndex = start + added - 1;
+        ShowStatus(PlaylistManager.DescribeAdd(added, check.Skipped), isError: check.Skipped.Count > 0);
     }
 
     private async void ToggleDisplay_Click(object sender, RoutedEventArgs e)
@@ -725,14 +874,21 @@ public partial class MainWindow : Window, IDisplayController, IDisplayRecoveryHo
         _liveWindow = new LiveOutputWindow(_libVLC);
         _liveWindow.StateChanged += LiveWindow_StateChanged;
         _liveWindow.HiddenByUser += LiveWindow_HiddenByUser;
+
+        if (!_liveWindow.IsPlayerAvailable)
+        {
+            // Images can still be shown; audio and video report a clear failure when played.
+            Log.Error("Recreated output has no media player: {Reason}", _liveWindow.PlayerInitError);
+            ShowStatus("The video and audio player could not be restarted. Images still work; restart ChurchDisplayApp to play audio or video.", isError: true);
+        }
         
         if (ViewModel != null)
         {
-            _liveWindow.MediaEnded += (s, e) => ViewModel.StopCommand.Execute(null);
+            _liveWindow.MediaEnded += (s, e) => ViewModel.HandleMediaEnded();
             _liveWindow.MediaError += (s, e) =>
             {
                 Log.Warning("Live output media error detected on recreated window. Forcing stop-state reconciliation.");
-                ViewModel.StopCommand.Execute(null);
+                ViewModel.HandleMediaError();
             };
             _mediaControlService?.UpdateLiveWindow(_liveWindow);
             _mediaControlService?.SetVolume(ViewModel.Volume);
@@ -853,15 +1009,21 @@ public partial class MainWindow : Window, IDisplayController, IDisplayRecoveryHo
         _singleScreenOutputActive = false;
         window.Topmost = false;
 
+        PlacementResult result = PlacementResult.Ok();
         if (!window.IsVisible)
         {
-            // Move it while still hidden so it appears straight on the projector, without taking focus.
-            _monitorService.PreMoveHiddenWindow(window, target);
-            window.ShowActivated = false;
-            window.Show();
+            // Move it while still hidden and verify its physical bounds before showing it, so it appears
+            // straight on the projector (without taking focus) and never over these controls.
+            result = _monitorService.PreMoveHiddenWindow(window, target, operatorMonitor);
+            if (result.Success)
+            {
+                window.ShowActivated = false;
+                window.Show();
+            }
         }
 
-        var result = _monitorService.PositionWindowOnMonitor(window, target, operatorMonitor, monitors);
+        if (result.Success)
+            result = _monitorService.PositionWindowOnMonitor(window, target, operatorMonitor, monitors);
         if (result.Success)
         {
             // Let WPF finish maximizing and laying out, then check again where the window really is.
@@ -926,20 +1088,19 @@ public partial class MainWindow : Window, IDisplayController, IDisplayRecoveryHo
         window.Width = 640;
         window.Height = 360;
 
+        // Bottom-right of this screen, placed in physical pixels. Converting a monitor edge to WPF Left/Top
+        // with one DPI scale is wrong when the monitors use different scaling.
         if (operatorMonitor != null)
-        {
-            // Bottom-right of this screen. WPF positions are in device-independent units.
-            var scale = VisualTreeHelper.GetDpi(this).DpiScaleX;
-            if (scale <= 0) scale = 1;
-            window.Left = operatorMonitor.Right / scale - window.Width - 24;
-            window.Top = operatorMonitor.Bottom / scale - window.Height - 72;
-        }
+            _monitorService.PlaceInMonitorCorner(window, operatorMonitor, 640, 360, 24, 72);
 
         _singleScreenOutputActive = true;
         if (!window.IsVisible)
         {
             window.ShowActivated = false;
             window.Show();
+            // Showing can re-apply WPF's own position; place it again now that it is visible.
+            if (operatorMonitor != null)
+                _monitorService.PlaceInMonitorCorner(window, operatorMonitor, 640, 360, 24, 72);
         }
 
         ReportProjector("Single-screen test: the output is in a small window on this screen.", isError: false, force: true);
@@ -1082,7 +1243,9 @@ public partial class MainWindow : Window, IDisplayController, IDisplayRecoveryHo
             // Always confirm the result through the status area, even if it repeats the last message.
             RefreshProjectorStatus();
             var final = ProjectorDisplayState.Describe(_displayState.Status, _displayState.Width, _displayState.Height);
-            var ok = _displayState.Status is ProjectorStatus.Connected or ProjectorStatus.Blanked;
+            // Single-screen test mode restoring its small window counts as a successful reset.
+            var ok = _displayState.Status is ProjectorStatus.Connected or ProjectorStatus.Blanked
+                or ProjectorStatus.TestWindow;
             ReportProjector(ok ? $"Reset complete: {final}" : $"Reset did not restore the projector. {_lastProjectorMessage}",
                 isError: !ok, force: true);
         }
@@ -1282,25 +1445,44 @@ public partial class MainWindow : Window, IDisplayController, IDisplayRecoveryHo
         // Capture the volume of what is playing now; Stop clears the now-playing item.
         float amenVolume = (float)vm.Volume;
 
-        // Stop current media and clear all state (including _currentlyLoadedPath)
+        // Stop current media and clear all state. Stop also cancels any earlier Amen (pending or playing),
+        // so two never overlap.
         vm.StopCommand.Execute(null);
 
-        // Play Amen resolve if available
-        if (_amenResolveService != null)
+        var service = _amenResolveService;
+        if (service == null)
+            return;
+
+        // This request is superseded by the next Amen or by Play/Stop/Blank/Next/Previous from either interface.
+        var request = _amenRequests.Begin();
+        try
         {
-            await Task.Delay(150);
-            _amenTask = Task.Run(async () =>
-            {
-                try
-                {
-                    await _amenResolveService.ExecuteResolveAsync(amenVolume);
-                }
-                catch (Exception ex)
-                {
-                    Log.Error(ex, "Amen resolve failed");
-                }
-            });
+            await Task.Delay(150, request); // let the stopped media release the audio device
         }
+        catch (OperationCanceledException)
+        {
+            Log.Information("Pending Amen cancelled before it started");
+            return;
+        }
+
+        _amenTask = Task.Run(async () =>
+        {
+            try
+            {
+                await service.ExecuteResolveAsync(amenVolume, request);
+            }
+            catch (Exception ex)
+            {
+                Log.Error(ex, "Amen resolve failed");
+            }
+        });
+    }
+
+    /// <summary>Cancels a pending Amen delay and silences an Amen that is playing.</summary>
+    private void CancelAmen()
+    {
+        _amenRequests.CancelAll();
+        _amenResolveService?.Cancel();
     }
 
     private void SavePlaylist_Click(object sender, RoutedEventArgs e) => SavePlaylistInteractive(forceSaveAs: false);
@@ -1318,7 +1500,11 @@ public partial class MainWindow : Window, IDisplayController, IDisplayRecoveryHo
     {
         if (_playlistManager.Items.Count == 0)
         {
-            ShowStatus("The playlist is empty. Add files before saving.", isError: true);
+            // Never write an empty list over a saved playlist; say what happened to the file.
+            ShowStatus(_playlistManager.IsEditedEmptyPlaylist
+                    ? $"The playlist is empty, so {_playlistManager.DisplayName} was not changed. Add items, or use Clear List to start a new playlist."
+                    : "The playlist is empty. Add files before saving.",
+                isError: true);
             return false;
         }
 
@@ -1401,29 +1587,40 @@ public partial class MainWindow : Window, IDisplayController, IDisplayRecoveryHo
         if (_isClosing)
             return;
 
-        if (!_vlcReady)
+        // Still starting, or the crash-recovery offer is not answered yet: keep the request and open it after.
+        if (!_vlcReady || !_startupRecoveryHandled)
         {
             _pendingShellPlaylist = path;
             return;
         }
 
-        if (!File.Exists(path))
+        if (!FileProbe.Exists(path))
         {
             ShowStatus($"Could not find the playlist {Path.GetFileName(path)}.", isError: true);
             return;
         }
 
         if (!ConfirmDiscardOrSavePlaylist())
+        {
+            ShowStatus($"{Path.GetFileName(path)} was not opened, so your current playlist is unchanged. Open it from {path} when ready.",
+                isError: true);
             return;
+        }
 
         LoadPlaylistFile(path);
     }
 
-    private void LoadPlaylistFile(string path)
+    /// <summary>
+    /// Opens a playlist without freezing the controls (a slow or offline network path cannot block Stop or
+    /// Blank). A newer open, or Clear List, supersedes one still in progress; a failed open keeps the current list.
+    /// </summary>
+    private async void LoadPlaylistFile(string path)
     {
+        var request = _playlistLoads.Begin();
+        ShowStatus($"Opening {Path.GetFileName(path)}…");
         try
         {
-            var problems = _playlistManager.LoadPlaylist(path);
+            var problems = await _playlistManager.LoadPlaylistAsync(path, request);
             _lastRemoved = null;
             _settings.LastPlaylistDirectory = Path.GetDirectoryName(path);
             _settings.Save();
@@ -1441,9 +1638,32 @@ public partial class MainWindow : Window, IDisplayController, IDisplayRecoveryHo
                 ShowStatus($"Opened {name} ({count} item(s))");
             }
         }
+        catch (OperationCanceledException)
+        {
+            Log.Information("Opening {Path} was superseded", path);
+        }
+        catch (PlaylistChangedDuringLoadException)
+        {
+            if (request.IsCancellationRequested)
+                return;
+            // The operator edited the list while the file was opening: nothing was replaced. Ask, and go through
+            // the usual save prompt again if they still want the file.
+            Log.Information("Opening {Path} stopped: the playlist was edited while it loaded", path);
+            var answer = MessageBox.Show(this,
+                $"You changed the playlist while {Path.GetFileName(path)} was opening, so your playlist was kept as it is.\n\n" +
+                $"Open {Path.GetFileName(path)} now instead?",
+                "Playlist Changed While Opening", MessageBoxButton.YesNo, MessageBoxImage.Question);
+            if (answer == MessageBoxResult.Yes && ConfirmDiscardOrSavePlaylist())
+                LoadPlaylistFile(path);
+            else
+                ShowStatus($"{Path.GetFileName(path)} was not opened; your changes are kept.");
+        }
         catch (Exception ex)
         {
+            if (request.IsCancellationRequested)
+                return; // superseded; a newer request reports its own result
             Log.Warning(ex, "Could not open playlist {Path}", path);
+            ShowStatus($"Could not open {Path.GetFileName(path)}; the current playlist is unchanged.", isError: true);
             MessageBox.Show($"Error opening playlist: {ex.Message}", "Error",
                 MessageBoxButton.OK, MessageBoxImage.Error);
         }
@@ -1451,14 +1671,12 @@ public partial class MainWindow : Window, IDisplayController, IDisplayRecoveryHo
 
     private void ClosePlaylist_Click(object sender, RoutedEventArgs e)
     {
-        if (_playlistManager.Items.Count == 0)
-        {
-            ViewModel?.StopCommand.Execute(null);
-            return;
-        }
-
+        // Always a full reset, even when the list is already empty: a saved playlist emptied item by item
+        // still remembers its file, and the next Save would otherwise overwrite that file.
         if (!ConfirmDiscardOrSavePlaylist())
             return;
+
+        _playlistLoads.CancelAll(); // an open still in progress must not refill the list afterwards
 
         ViewModel?.StopCommand.Execute(null);
         _playlistManager.Clear();
@@ -1494,7 +1712,7 @@ public partial class MainWindow : Window, IDisplayController, IDisplayRecoveryHo
     /// </summary>
     private void OfferPlaylistRecovery()
     {
-        if (_isClosing || !_playlistManager.HasRecovery || _playlistManager.Items.Count > 0)
+        if (_isClosing || !_playlistManager.RecoveryUnresolved || _playlistManager.Items.Count > 0)
             return;
 
         var answer = MessageBox.Show(
@@ -1504,24 +1722,49 @@ public partial class MainWindow : Window, IDisplayController, IDisplayRecoveryHo
             MessageBoxButton.YesNo,
             MessageBoxImage.Question);
 
-        try
+        if (answer != MessageBoxResult.Yes)
         {
-            if (answer == MessageBoxResult.Yes)
-            {
-                _playlistManager.RestoreRecovery();
-                ShowStatus($"Restored your unsaved playlist ({_playlistManager.Items.Count} item(s)). Press Ctrl+S to save it.");
-            }
-            else
-            {
-                _playlistManager.DeleteRecovery();
-            }
+            var kept = _playlistManager.DeclineRecovery();
+            ShowStatus(kept != null
+                ? $"Unsaved playlist not restored. A copy is kept at {kept} in case you need it."
+                : "Unsaved playlist not restored.");
+            return;
         }
-        catch (Exception ex)
+
+        var result = _playlistManager.TryRestoreRecovery();
+        var folder = Path.GetDirectoryName(_playlistManager.RecoveryPath);
+        switch (result.Status)
         {
-            Log.Warning(ex, "Could not restore the recovery playlist");
-            MessageBox.Show($"The recovered playlist could not be loaded: {ex.Message}", "Error",
-                MessageBoxButton.OK, MessageBoxImage.Error);
-            _playlistManager.DeleteRecovery();
+            case RecoveryRestoreStatus.Restored:
+                ShowStatus($"Restored your unsaved playlist ({_playlistManager.Items.Count} item(s)). Press Ctrl+S to save it.");
+                break;
+
+            case RecoveryRestoreStatus.RestoredFromBackup:
+                ShowStatus($"Restored your unsaved playlist from its backup copy ({_playlistManager.Items.Count} item(s)). " +
+                    "The newest copy was damaged and has been kept. Press Ctrl+S to save.", isError: true);
+                break;
+
+            case RecoveryRestoreStatus.Damaged:
+                MessageBox.Show(this,
+                    "The unsaved playlist could not be restored because its recovery files are damaged.\n\n" +
+                    $"Nothing was deleted: the files were kept in\n{folder}\nas:\n" +
+                    string.Join("\n", result.PreservedCopies.Select(Path.GetFileName)) +
+                    $"\n\nDetails: {result.Error}",
+                    "Restore Playlist", MessageBoxButton.OK, MessageBoxImage.Warning);
+                break;
+
+            case RecoveryRestoreStatus.Unreadable:
+                MessageBox.Show(this,
+                    "The unsaved playlist could not be read right now" +
+                    (result.Error != null ? $" ({result.Error})" : "") + ".\n\n" +
+                    "It has been kept and will be offered again the next time the app starts. Until then, " +
+                    "save your work with Ctrl+S: automatic crash snapshots are paused so they cannot overwrite it.",
+                    "Restore Playlist", MessageBoxButton.OK, MessageBoxImage.Warning);
+                break;
+
+            case RecoveryRestoreStatus.NotFound:
+                ShowStatus("The unsaved playlist is no longer there, so there was nothing to restore.", isError: true);
+                break;
         }
     }
 
@@ -1641,11 +1884,13 @@ public partial class MainWindow : Window, IDisplayController, IDisplayRecoveryHo
         if (vm == null) return;
         vm.PreviousCommand.Execute(null);
     }
-    public void Play()
+    public RemotePlayOutcome Play()
     {
         var vm = EnsureVlcReady();
-        if (vm == null) return;
-        vm.PlayCommand.Execute(null);
+        if (vm == null) return new RemotePlayOutcome(RemotePlayResult.NotReady);
+        return vm.PlayFromRemote(out var failure)
+            ? RemotePlayOutcome.Started
+            : new RemotePlayOutcome(RemotePlayResult.Failed, failure);
     }
     public void Pause()
     {
@@ -1685,25 +1930,39 @@ public partial class MainWindow : Window, IDisplayController, IDisplayRecoveryHo
         if (vm == null) return;
         vm.Volume = Math.Clamp(vm.Volume - 0.02, 0.0, 1.0);
     }
-    public RemotePlayResult PlayIndex(int index, int? expectedPlaylistVersion = null)
+    public RemotePlayOutcome PlayIndex(int index, int? expectedPlaylistVersion = null)
     {
         var vm = EnsureVlcReady();
-        if (vm == null) return RemotePlayResult.NotReady;
+        if (vm == null) return new RemotePlayOutcome(RemotePlayResult.NotReady);
 
         // The remote's list is out of date: the operator added, removed, or reordered items since it loaded.
         if (expectedPlaylistVersion is int expected && expected != _playlistManager.Version)
         {
             Log.Information("Remote play of index {Index} rejected: playlist version {Expected} is stale (now {Current})",
                 index, expected, _playlistManager.Version);
-            return RemotePlayResult.StalePlaylist;
+            return new RemotePlayOutcome(RemotePlayResult.StalePlaylist);
         }
 
         if (index < 0 || index >= _playlistManager.Items.Count)
-            return RemotePlayResult.NotFound;
+            return new RemotePlayOutcome(RemotePlayResult.NotFound);
 
-        vm.SelectedItem = _playlistManager.Items[index];
-        vm.PlayCommand.Execute(null);
-        return RemotePlayResult.Started;
+        var item = _playlistManager.Items[index];
+
+        // Checked before touching the selection or playback: what is on screen now keeps playing, and the
+        // operator gets a status message instead of a dialog box that would block the controls.
+        if (!FileProbe.Exists(item.FullPath))
+        {
+            item.IsMissing = true;
+            var message = $"'{item.FileName}' is missing or its drive is disconnected.";
+            Log.Warning("Remote play of {File} refused: file missing", item.FullPath);
+            ShowStatus($"Phone remote: {message}", isError: true);
+            return new RemotePlayOutcome(RemotePlayResult.FileMissing, message);
+        }
+
+        vm.SelectedItem = item;
+        return vm.PlayFromRemote(out var failure)
+            ? RemotePlayOutcome.Started
+            : new RemotePlayOutcome(RemotePlayResult.Failed, failure);
     }
 
     public void Amen()

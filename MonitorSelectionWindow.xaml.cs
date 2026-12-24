@@ -69,7 +69,7 @@ public partial class MonitorSelectionWindow : Window
                 label.Inlines.Add(new System.Windows.Documents.Run(m.FriendlyName) { FontWeight = FontWeights.SemiBold });
                 label.Inlines.Add(new System.Windows.Documents.LineBreak());
             }
-            label.Inlines.Add(new System.Windows.Documents.Run($"{m.Width} × {m.Height}"));
+            label.Inlines.Add(new System.Windows.Documents.Run(DisplaySelection.MonitorDetails(m)));
             if (isCurrent)
             {
                 label.Inlines.Add(new System.Windows.Documents.LineBreak());
@@ -98,7 +98,8 @@ public partial class MonitorSelectionWindow : Window
                     BorderBrush = accent,
                     BorderThickness = new Thickness(isCurrent ? 3 : 1),
                     Cursor = System.Windows.Input.Cursors.Hand,
-                    ToolTip = $"Use screen {i + 1} ({DisplaySelection.RelativePosition(m, operatorMonitor)}) as the projector",
+                    ToolTip = $"Use screen {i + 1} ({DisplaySelection.RelativePosition(m, operatorMonitor)}) as the projector"
+                        + (DisplaySelection.WindowsDisplayNumber(m.DeviceName) is int n ? $"\nWindows device: DISPLAY{n}" : ""),
                     Tag = m
                 };
                 button.Click += MonitorButton_Click;

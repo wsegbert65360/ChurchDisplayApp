@@ -95,9 +95,16 @@ public class PlaylistManager
     /// </summary>
     public int Version { get; private set; }
 
+    /// <summary>
+    /// Increases on every change the operator could lose: list changes (like <see cref="Version"/>) and also
+    /// per-item volume changes. A background open compares it to decide whether it may still replace the list.
+    /// </summary>
+    public long EditStamp { get; private set; }
+
     private void Items_CollectionChanged(object? sender, NotifyCollectionChangedEventArgs e)
     {
         Version++;
+        EditStamp++;
 
         if (e.OldItems != null)
         {
@@ -115,11 +122,37 @@ public class PlaylistManager
             }
         }
 
-        // Any collection mutation (add/remove/reorder/replace) marks playlist dirty.
+        // Any collection mutation (add/remove/reorder/replace) marks playlist dirty, with one exception: an
+        // untitled playlist whose last item was removed is the same as a new, empty one (nothing to save).
+        // A saved playlist emptied by the operator stays dirty and keeps its file name, so the edit shows.
         if (e.Action != NotifyCollectionChangedAction.Reset)
         {
-            IsDirty = true;
+            if (Items.Count == 0)
+            {
+                IsDirty = CurrentFilePath != null;
+                DeleteRecovery(); // a snapshot of items the operator has since removed must not come back
+            }
+            else
+            {
+                IsDirty = true;
+            }
         }
+    }
+
+    /// <summary>True for an empty playlist that came from a file and was emptied by the operator.</summary>
+    public bool IsEditedEmptyPlaylist => Items.Count == 0 && CurrentFilePath != null;
+
+    /// <summary>
+    /// Before building a new service: if the list is a saved playlist the operator emptied item by item,
+    /// forget that file (as Clear List does) so the new service is untitled and Save cannot overwrite it.
+    /// </summary>
+    /// <returns>True when the old file was forgotten.</returns>
+    public bool StartNewIfEmptied()
+    {
+        if (!IsEditedEmptyPlaylist)
+            return false;
+        Clear();
+        return true;
     }
 
     private void HookItem(PlaylistItem item)
@@ -145,31 +178,104 @@ public class PlaylistManager
     {
         if (e.PropertyName == nameof(PlaylistItem.Volume))
         {
+            EditStamp++;
             IsDirty = true;
         }
     }
 
     /// <summary>Adds files to the playlist using the default service volume.</summary>
-    public void AddFiles(string[] filePaths)
-    {
+    public FileCheckResult AddFiles(string[] filePaths) =>
         AddFiles(filePaths, AppSettings.Current.DefaultServiceVolume);
+
+    /// <summary>
+    /// Adds multiple files to the playlist with a specified default volume. Checks each file first (on the
+    /// calling thread: use <see cref="CheckFilesAsync"/> + <see cref="AddCheckedFiles"/> from the UI).
+    /// </summary>
+    /// <returns>What was added and what was skipped, and why.</returns>
+    public FileCheckResult AddFiles(string[] filePaths, double volume)
+    {
+        var check = CheckFiles(filePaths ?? Array.Empty<string>());
+        AddCheckedFiles(check.Accepted, volume);
+        return check;
     }
 
     /// <summary>
-    /// Adds multiple files to the playlist with a specified default volume.
+    /// The one validation used by the file dialog, drag-and-drop and the service builder. Touches the disk
+    /// but not the playlist, so it is safe to run on a background thread.
     /// </summary>
-    public void AddFiles(string[] filePaths, double volume)
+    public static FileCheckResult CheckFiles(IEnumerable<string> filePaths)
     {
-        if (filePaths == null || filePaths.Length == 0)
-            return;
-
-        foreach (var filePath in filePaths)
+        var accepted = new List<string>();
+        var skipped = new List<SkippedFile>();
+        foreach (var path in filePaths)
         {
-            if (ValidateFile(filePath))
-            {
-                Items.Add(new PlaylistItem(filePath, volume));
-            }
+            var reason = WhyUnusable(path);
+            if (reason == null)
+                accepted.Add(path);
+            else
+                skipped.Add(new SkippedFile(path, reason));
         }
+        return new FileCheckResult(accepted, skipped);
+    }
+
+    /// <summary><see cref="CheckFiles"/> off the UI thread, so a slow or offline drive cannot freeze the controls.</summary>
+    public static Task<FileCheckResult> CheckFilesAsync(IEnumerable<string> filePaths, CancellationToken cancellationToken = default)
+    {
+        var list = filePaths.ToList();
+        return Task.Run(() => CheckFiles(list), cancellationToken);
+    }
+
+    /// <summary>Adds files already accepted by <see cref="CheckFiles"/>. Call on the UI thread.</summary>
+    /// <param name="insertAt">Position to insert at (clamped), or null to append.</param>
+    /// <returns>The number of items added.</returns>
+    public int AddCheckedFiles(IEnumerable<string> accepted, double volume, int? insertAt = null)
+    {
+        var index = insertAt is int i ? Math.Clamp(i, 0, Items.Count) : Items.Count;
+        var added = 0;
+        foreach (var path in accepted)
+        {
+            Items.Insert(index++, new PlaylistItem(path, volume));
+            added++;
+        }
+        return added;
+    }
+
+    /// <summary>Null when the file can be added, otherwise a short reason for the operator.</summary>
+    private static string? WhyUnusable(string? filePath)
+    {
+        try
+        {
+            if (string.IsNullOrWhiteSpace(filePath))
+                return "no file name";
+            if (Directory.Exists(filePath))
+                return "a folder, not a file";
+            if (!MediaConstants.IsSupported(filePath))
+                return "not a supported picture, video or audio type";
+            if (!FileProbe.Exists(filePath))
+                return "not found (drive disconnected?)";
+            return null;
+        }
+        catch (Exception ex)
+        {
+            Serilog.Log.Debug(ex, "File validation failed for {Path}", filePath);
+            return "could not be checked";
+        }
+    }
+
+    /// <summary>Operator message for an add: counts only what was really added, and says why anything was skipped.</summary>
+    public static string DescribeAdd(int added, IReadOnlyList<SkippedFile> skipped)
+    {
+        var addedText = added == 1 ? "Added 1 item." : $"Added {added} items.";
+        if (skipped.Count == 0)
+            return addedText;
+
+        const int shown = 3;
+        var details = string.Join("; ", skipped.Take(shown).Select(s => $"{Path.GetFileName(s.Path)}: {s.Reason}"));
+        var more = skipped.Count > shown ? $"; and {skipped.Count - shown} more" : "";
+        var skippedText = skipped.Count == 1 ? "Skipped 1 file" : $"Skipped {skipped.Count} files";
+        return added == 0
+            ? $"Nothing was added. {skippedText} ({details}{more})."
+            : $"{addedText} {skippedText} ({details}{more}).";
     }
 
     /// <summary>
@@ -216,7 +322,7 @@ public class PlaylistManager
             if (string.IsNullOrWhiteSpace(filePath))
                 return false;
 
-            if (!File.Exists(filePath))
+            if (!FileProbe.Exists(filePath))
                 return false;
 
             return MediaConstants.IsSupported(filePath);
@@ -275,12 +381,19 @@ public class PlaylistManager
 
     /// <summary>
     /// Writes a crash-recovery snapshot of the playlist to <see cref="RecoveryPath"/>.
-    /// Does not change the dirty flag or the current file. Never throws.
+    /// Does not change the dirty flag or the current file. Never throws. Does nothing while a recovery
+    /// snapshot from an earlier session is still unresolved, so it can never be overwritten.
     /// </summary>
     public void SaveRecovery()
     {
         if (string.IsNullOrEmpty(RecoveryPath) || Items.Count == 0)
             return;
+
+        if (RecoveryUnresolved)
+        {
+            Serilog.Log.Debug("Recovery snapshot skipped: the previous session's recovery file is not resolved yet");
+            return;
+        }
 
         try
         {
@@ -292,19 +405,37 @@ public class PlaylistManager
         }
     }
 
-    /// <summary>Gets whether a crash-recovery snapshot exists.</summary>
-    public bool HasRecovery => !string.IsNullOrEmpty(RecoveryPath) && File.Exists(RecoveryPath);
+    private string? RecoveryBackupPath => string.IsNullOrEmpty(RecoveryPath) ? null : RecoveryPath + ".bak";
 
-    /// <summary>Deletes the crash-recovery snapshot, if any. Never throws.</summary>
+    /// <summary>Gets whether a crash-recovery snapshot (or its backup copy) exists.</summary>
+    public bool HasRecovery =>
+        !string.IsNullOrEmpty(RecoveryPath) && (File.Exists(RecoveryPath) || File.Exists(RecoveryBackupPath));
+
+    /// <summary>
+    /// True while a recovery snapshot left by an earlier session has not been restored, declined or set aside.
+    /// While true, nothing in this class writes, replaces or deletes the recovery files.
+    /// </summary>
+    public bool RecoveryUnresolved { get; private set; }
+
+    /// <summary>
+    /// Call once at startup, before autosave runs: protects any snapshot left by a crash until the operator
+    /// has dealt with it.
+    /// </summary>
+    public void HoldExistingRecovery() => RecoveryUnresolved = HasRecovery;
+
+    /// <summary>
+    /// Deletes this session's crash-recovery snapshot, if any. Never throws. Never deletes an unresolved
+    /// snapshot from an earlier session (use <see cref="DeclineRecovery"/> for that).
+    /// </summary>
     public void DeleteRecovery()
     {
-        if (string.IsNullOrEmpty(RecoveryPath))
+        if (string.IsNullOrEmpty(RecoveryPath) || RecoveryUnresolved)
             return;
 
         try
         {
             File.Delete(RecoveryPath);
-            File.Delete(RecoveryPath + ".bak");
+            File.Delete(RecoveryBackupPath!);
         }
         catch (Exception ex)
         {
@@ -313,15 +444,150 @@ public class PlaylistManager
     }
 
     /// <summary>
-    /// Loads the crash-recovery snapshot as an unsaved (dirty, untitled) playlist.
+    /// The operator chose not to restore the earlier session's playlist. The snapshot is moved to
+    /// <see cref="DeclinedRecoveryPath"/> (replacing any previous declined copy) rather than deleted, in case
+    /// the choice was a mistake. Never throws.
     /// </summary>
-    /// <returns>Paths that were in the snapshot but are missing or unusable.</returns>
-    public IReadOnlyList<string> RestoreRecovery()
+    /// <returns>The path of the kept copy, or null if none could be kept.</returns>
+    public string? DeclineRecovery()
     {
         if (string.IsNullOrEmpty(RecoveryPath))
-            throw new InvalidOperationException("No recovery file is configured.");
+            return null;
 
-        return LoadCore(RecoveryPath, fromRecovery: true);
+        // Keep both copies: if the main file is damaged, the backup may be the only good one.
+        var sources = new[] { (From: RecoveryPath, To: DeclinedRecoveryPath!), (From: RecoveryBackupPath!, To: DeclinedRecoveryBackupPath!) };
+        string? kept = null;
+        var allKept = true;
+        foreach (var (from, to) in sources)
+        {
+            if (!File.Exists(from))
+                continue;
+            try
+            {
+                File.Copy(from, to, overwrite: true);
+                kept ??= to;
+            }
+            catch (Exception ex)
+            {
+                allKept = false;
+                Serilog.Log.Warning(ex, "Could not keep a copy of declined recovery file {Path}", from);
+            }
+        }
+
+        RecoveryUnresolved = false;
+        if (allKept)
+            DeleteRecovery();
+        else
+            RecoveryUnresolved = true; // a copy could not be kept: never delete the last one
+        return kept;
+    }
+
+    /// <summary>Where a declined recovery playlist is kept.</summary>
+    public string? DeclinedRecoveryPath => string.IsNullOrEmpty(RecoveryPath)
+        ? null
+        : Path.Combine(Path.GetDirectoryName(RecoveryPath)!,
+            Path.GetFileNameWithoutExtension(RecoveryPath) + "-declined" + Path.GetExtension(RecoveryPath));
+
+    /// <summary>Where the backup of a declined recovery playlist is kept (it may be the only undamaged copy).</summary>
+    public string? DeclinedRecoveryBackupPath => string.IsNullOrEmpty(RecoveryPath)
+        ? null
+        : Path.Combine(Path.GetDirectoryName(RecoveryPath)!,
+            Path.GetFileNameWithoutExtension(RecoveryPath) + "-declined-backup" + Path.GetExtension(RecoveryPath));
+
+    /// <summary>
+    /// Restores the crash-recovery snapshot as an unsaved (dirty, untitled) playlist. Tries the snapshot, then
+    /// its backup. A damaged copy is first preserved under a unique timestamped name, so nothing is lost.
+    /// If a copy could not be read at all (for example the disk was busy), every file is left in place and
+    /// the snapshot stays protected for the next launch. Never throws; the current list is kept on failure.
+    /// </summary>
+    public RecoveryRestoreResult TryRestoreRecovery()
+    {
+        if (string.IsNullOrEmpty(RecoveryPath))
+            return new(RecoveryRestoreStatus.NotFound, Array.Empty<string>(), Array.Empty<string>(), null);
+
+        var candidates = new[] { RecoveryPath, RecoveryBackupPath! }.Where(File.Exists).ToList();
+        if (candidates.Count == 0)
+        {
+            RecoveryUnresolved = false;
+            return new(RecoveryRestoreStatus.NotFound, Array.Empty<string>(), Array.Empty<string>(), null);
+        }
+
+        var preserved = new List<string>();
+        var damaged = new List<string>();
+        string? firstError = null;
+        var unreadable = false;
+
+        foreach (var path in candidates)
+        {
+            string json;
+            try
+            {
+                json = File.ReadAllText(path);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                // Stop here rather than fall back to the (older) backup: once restored, autosave would later
+                // replace this newer copy, which might be readable again after a restart.
+                Serilog.Log.Warning(ex, "Recovery file {Path} could not be read", path);
+                unreadable = true;
+                firstError ??= ex.Message;
+                break;
+            }
+
+            try
+            {
+                var problems = LoadFromText(json, path, fromRecovery: true);
+                RecoveryUnresolved = false;
+                var status = path == RecoveryPath
+                    ? RecoveryRestoreStatus.Restored
+                    : RecoveryRestoreStatus.RestoredFromBackup;
+                return new(status, problems, preserved, firstError);
+            }
+            catch (InvalidOperationException ex)
+            {
+                Serilog.Log.Warning(ex, "Recovery file {Path} is damaged", path);
+                firstError ??= ex.Message;
+                damaged.Add(path);
+                var copy = PreserveDamagedCopy(path);
+                if (copy != null)
+                    preserved.Add(copy);
+            }
+        }
+
+        // Nothing could be restored. Every damaged copy has been preserved; a copy that could not even be
+        // read is left exactly where it is.
+        if (unreadable || preserved.Count < damaged.Count)
+            return new(RecoveryRestoreStatus.Unreadable, Array.Empty<string>(), preserved, firstError);
+
+        // All copies were damaged and are safely preserved elsewhere, so the originals can go.
+        RecoveryUnresolved = false;
+        DeleteRecovery();
+        return new(RecoveryRestoreStatus.Damaged, Array.Empty<string>(), preserved, firstError);
+    }
+
+    /// <summary>Copies a damaged recovery file to a unique timestamped name next to it. Returns null on failure.</summary>
+    private string? PreserveDamagedCopy(string path)
+    {
+        try
+        {
+            var dir = Path.GetDirectoryName(RecoveryPath!)!;
+            var baseName = Path.GetFileNameWithoutExtension(RecoveryPath!)
+                + (path == RecoveryPath ? "-damaged-" : "-backup-damaged-")
+                + DateTime.Now.ToString("yyyyMMdd-HHmmss");
+            var ext = Path.GetExtension(RecoveryPath!);
+            var target = Path.Combine(dir, baseName + ext);
+            for (var n = 2; File.Exists(target); n++)
+                target = Path.Combine(dir, $"{baseName}-{n}{ext}");
+
+            File.Copy(path, target, overwrite: false);
+            Serilog.Log.Information("Kept damaged recovery file {Path} as {Copy}", path, target);
+            return target;
+        }
+        catch (Exception ex)
+        {
+            Serilog.Log.Error(ex, "Could not keep a copy of damaged recovery file {Path}", path);
+            return null;
+        }
     }
 
     private void WritePlaylistFile(string filePath, string? relativeTo)
@@ -367,22 +633,86 @@ public class PlaylistManager
     /// <returns>Paths that were in the file but are missing or unusable.</returns>
     public IReadOnlyList<string> LoadPlaylist(string filePath) => LoadCore(filePath, fromRecovery: false);
 
-    private IReadOnlyList<string> LoadCore(string filePath, bool fromRecovery)
+    private IReadOnlyList<string> LoadCore(string filePath, bool fromRecovery) =>
+        Apply(ReadAndParse(filePath, fromRecovery), filePath, fromRecovery);
+
+    /// <summary>
+    /// Opens a playlist without blocking the caller's thread: the disk read, the existence checks for every
+    /// item and the parsing run in the background; only replacing the list happens on the calling (UI) thread.
+    /// If <paramref name="cancellationToken"/> is cancelled first (a newer open superseded this one), the list
+    /// is not touched. On any failure the current playlist is kept.
+    /// </summary>
+    /// <exception cref="OperationCanceledException">The load was superseded.</exception>
+    /// <exception cref="PlaylistChangedDuringLoadException">
+    /// The operator changed the playlist while the file was being read; nothing was replaced.
+    /// </exception>
+    /// <exception cref="InvalidOperationException">The file could not be read or used.</exception>
+    public async Task<IReadOnlyList<string>> LoadPlaylistAsync(string filePath, CancellationToken cancellationToken = default)
     {
+        // What the operator agreed to replace (they answered the save prompt for this list as it was then).
+        var stampAtStart = EditStamp;
+        var parsed = await Task.Run(() => ReadAndParse(filePath, fromRecovery: false), cancellationToken);
+        cancellationToken.ThrowIfCancellationRequested();
+
+        // Edits made while a slow file was opening (an item added, removed, moved or its volume changed) were
+        // never covered by that prompt, so they must not be thrown away silently.
+        if (EditStamp != stampAtStart)
+            throw new PlaylistChangedDuringLoadException(filePath);
+
+        return Apply(parsed, filePath, fromRecovery: false);
+    }
+
+    /// <summary>Reads and parses a playlist file. Does not touch the list; safe on any thread.</summary>
+    private ParsedPlaylist ReadAndParse(string filePath, bool fromRecovery)
+    {
+        string json;
         try
         {
             if (!File.Exists(filePath))
                 throw new FileNotFoundException("Playlist file not found", filePath);
 
-            var json = File.ReadAllText(filePath);
-            var baseDirectory = fromRecovery ? null : Path.GetDirectoryName(Path.GetFullPath(filePath));
+            json = File.ReadAllText(filePath);
+        }
+        catch (Exception ex)
+        {
+            throw new InvalidOperationException($"Failed to load playlist: {ex.Message}", ex);
+        }
 
+        return ParseText(json, filePath, fromRecovery);
+    }
+
+    /// <summary>Parses <paramref name="json"/> and replaces the list only if it parses. Throws InvalidOperationException.</summary>
+    private IReadOnlyList<string> LoadFromText(string json, string filePath, bool fromRecovery) =>
+        Apply(ParseText(json, filePath, fromRecovery), filePath, fromRecovery);
+
+    /// <summary>Parses without touching the list; safe on any thread. Throws InvalidOperationException.</summary>
+    private ParsedPlaylist ParseText(string json, string filePath, bool fromRecovery)
+    {
+        try
+        {
+            var baseDirectory = fromRecovery ? null : Path.GetDirectoryName(Path.GetFullPath(filePath));
             var parsed = ParsePlaylist(json, baseDirectory);
 
             if (parsed.Items.Count == 0 && parsed.Invalid.Count > 0)
                 throw new InvalidOperationException(
                     $"None of the {parsed.Invalid.Count} entries in this playlist could be used.");
+            return parsed;
+        }
+        catch (JsonException ex)
+        {
+            throw new InvalidOperationException($"Failed to parse playlist: {ex.Message}", ex);
+        }
+        catch (Exception ex) when (ex is not InvalidOperationException)
+        {
+            throw new InvalidOperationException($"Failed to load playlist: {ex.Message}", ex);
+        }
+    }
 
+    /// <summary>Replaces the list with a parsed playlist. Call on the UI thread.</summary>
+    private IReadOnlyList<string> Apply(ParsedPlaylist parsed, string filePath, bool fromRecovery)
+    {
+        try
+        {
             UnhookAllItems();
             Items.Clear();
 

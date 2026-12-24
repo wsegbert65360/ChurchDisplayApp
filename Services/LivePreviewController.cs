@@ -29,6 +29,8 @@ public sealed class LivePreviewController
     private readonly DispatcherTimer _timer;
     private PreviewKind? _lastKind;
     private string? _lastPath;
+    private long? _lastSession;
+    private ProjectorStatus _lastStatus = ProjectorStatus.Connected;
     private DateTime _lastFrameUtc = DateTime.MinValue;
     private bool _updateInProgress;
     // Set when a change arrived (or a result was discarded) while an update was running; triggers one more pass.
@@ -131,13 +133,17 @@ public sealed class LivePreviewController
             });
         }
 
-        // New media: drop the old frame straight away so it cannot be mistaken for what is on screen now.
-        if (!string.Equals(currentPath, _lastPath, StringComparison.OrdinalIgnoreCase))
+        // New media, the same video started again, or the output just stopped reaching the congregation: drop
+        // the old frame straight away so it cannot be mistaken for what is on screen now.
+        var session = liveWindow.PlaybackSessionId;
+        if (PreviewFrameReset.Needed(_lastPath, _lastSession, _lastStatus, currentPath, session, status))
         {
-            _lastPath = currentPath;
             _previewImage.Source = BlackFrame;
             _lastFrameUtc = DateTime.MinValue;
         }
+        _lastPath = currentPath;
+        if (session != null) _lastSession = session; // pause/blank keep the session; null means stopped/image
+        _lastStatus = status;
 
         if (currentPath == null)
         {
@@ -158,6 +164,15 @@ public sealed class LivePreviewController
             return;
         }
 
+        // Audio (or anything that is neither image nor video): the projector shows no picture, so neither does
+        // the preview. Never ask VLC for a frame here: a leftover frame from earlier video must not reappear.
+        if (kind == PreviewKind.None)
+        {
+            _previewImage.Source = BlackFrame;
+            _previewLabel.Text = $"{statusLabel} · Audio";
+            return;
+        }
+
         // Paused video: VLC returns no snapshot, so keep the last real frame (it is the paused frame).
         if (kind == PreviewKind.Video && !liveWindow.IsPlaying && !ReferenceEquals(_previewImage.Source, BlackFrame)
             && _previewImage.Source != null)
@@ -167,15 +182,16 @@ public sealed class LivePreviewController
         }
 
         // Capture what this snapshot is for, so the result can be checked after the await.
-        var contentVersion = liveWindow.ContentVersion;
-        var sessionId = liveWindow.PlaybackSessionId;
+        var requested = Capture(liveWindow, status);
 
         // For images this is just the displayed bitmap (no disk I/O); for video it is a VLC snapshot.
         var snapshot = await liveWindow.GetCurrentSnapshotAsync();
 
         // Anything may have changed while the snapshot was taken: a blank, a disconnect, new media, a new
         // window. If so, publish nothing from this pass (not the frame, not the label) and look again at once.
-        if (!IsStillCurrent(liveWindow, status, currentPath, contentVersion, sessionId))
+        var now = _getLiveWindow();
+        if (now == null || now.IsDisposed
+            || !PreviewSnapshotKey.StillCurrent(requested, Capture(now, _displayState?.Status ?? ProjectorStatus.Connected)))
         {
             DiscardedSnapshots++;
             _refreshPending = true;
@@ -197,23 +213,16 @@ public sealed class LivePreviewController
             var stale = _lastFrameUtc == DateTime.MinValue || DateTime.UtcNow - _lastFrameUtc > StaleFrameAfter;
             _previewLabel.Text = stale ? $"{statusLabel} · Waiting for video…" : statusLabel;
         }
+        else if (kind == PreviewKind.Video)
+        {
+            // Paused before any frame arrived: the preview stays black; the label must not claim live video.
+            _previewLabel.Text = $"{statusLabel} · Paused";
+        }
     }
 
-    /// <summary>
-    /// True when the window, projector status, media, content version and playback session are all unchanged
-    /// since the snapshot was requested.
-    /// </summary>
-    private bool IsStillCurrent(LiveOutputWindow window, ProjectorStatus status, string? path,
-        int contentVersion, long? sessionId)
-    {
-        return ReferenceEquals(_getLiveWindow(), window)
-            && !window.IsDisposed
-            && (_displayState?.Status ?? ProjectorStatus.Connected) == status
-            && string.Equals(window.CurrentMediaPath, path, StringComparison.OrdinalIgnoreCase)
-            && window.ContentVersion == contentVersion
-            && window.PlaybackSessionId == sessionId
-            && window.IsShowingContent;
-    }
+    private static PreviewSnapshotKey Capture(LiveOutputWindow window, ProjectorStatus status) =>
+        new(window, status, window.CurrentMediaPath, window.ContentVersion, window.PlaybackSessionId,
+            window.IsShowingContent);
 
     private static BitmapSource CreateBlackFrame()
     {

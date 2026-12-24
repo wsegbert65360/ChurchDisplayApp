@@ -141,4 +141,8 @@ Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall delete rule name=
 Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall delete rule name=""ChurchDisplayApp Remote Fallback"""; Flags: runhidden; RunOnceId: "UninstallFirewall2"
 
 [UninstallDelete]
-Type: filesandordirs; Name: "{app}"
+; No recursive delete of {app}: Inno Setup already removes every file it installed, and anything else in
+; the folder (a playlist or media saved there by mistake) belongs to the operator and is kept.
+; Settings, logs and crash-recovery playlists live in %APPDATA%\ChurchDisplayApp and are never touched.
+; The only generated file that may appear in {app} is VLC's plugin cache, which VLC rebuilds as needed.
+Type: files; Name: "{app}\libvlc\win-x64\plugins\plugins.dat"

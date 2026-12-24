@@ -19,6 +19,7 @@ public sealed class RemoteControlServer
 {
     private IHost? _host;
     private volatile bool _isShuttingDown;
+    private readonly Services.VolumeSequenceGate _volumeOrder = new();
 
     /// <summary>Gets a value indicating whether the remote control server is currently running.</summary>
     public bool IsRunning => _host != null;
@@ -122,18 +123,27 @@ public sealed class RemoteControlServer
             if (_isShuttingDown) return Results.StatusCode(503);
             Log.Information("Remote: Play index {Index} (playlist version {Version})", index, v);
 
-            // Runs synchronously on the UI thread so a stale request is rejected before anything plays.
-            var result = await dispatcher.InvokeAsync(() => controller.PlayIndex(index, v));
-            return result switch
-            {
-                RemotePlayResult.Started => Results.Ok(new { ok = true }),
-                RemotePlayResult.StalePlaylist => Results.Conflict(new { ok = false, reason = "playlist-changed" }),
-                RemotePlayResult.NotFound => Results.NotFound(new { ok = false }),
-                _ => Results.StatusCode(503)
-            };
+            // Runs synchronously on the UI thread so a stale request is rejected before anything plays, and the
+            // phone learns whether playback really started.
+            var outcome = await dispatcher.InvokeAsync(() => controller.PlayIndex(index, v));
+            return ToResult(outcome);
         });
 
-        MapAction(app, dispatcher, "/api/play", "Play", controller.Play);
+        // Play/resume also reports the real result (it used to answer OK before anything had run).
+        app.MapPost("/api/play", async () =>
+        {
+            if (_isShuttingDown) return Results.StatusCode(503);
+            Log.Information("Remote: Play");
+            try
+            {
+                return ToResult(await dispatcher.InvokeAsync(() => controller.Play()));
+            }
+            catch (Exception ex)
+            {
+                Log.Error(ex, "Remote action Play failed");
+                return ToResult(new RemotePlayOutcome(RemotePlayResult.Failed, "Play failed on the computer."));
+            }
+        });
         MapAction(app, dispatcher, "/api/pause", "Pause", controller.Pause);
         MapAction(app, dispatcher, "/api/stop", "Stop", controller.Stop);
         MapAction(app, dispatcher, "/api/blank", "Blank", controller.Blank);
@@ -141,9 +151,16 @@ public sealed class RemoteControlServer
         MapAction(app, dispatcher, "/api/volume/up", "Volume Up", controller.VolumeUp);
         MapAction(app, dispatcher, "/api/volume/down", "Volume Down", controller.VolumeDown);
 
-        app.MapPost("/api/volume/{level:double}", (double level) =>
+        // c = the phone's id for this page load, s = its request number. Older numbers are ignored.
+        app.MapPost("/api/volume/{level:double}", (double level, string? c, long? s) =>
         {
             if (_isShuttingDown) return Results.StatusCode(503);
+
+            if (!_volumeOrder.TryAccept(c, s))
+            {
+                Log.Debug("Remote: ignored out-of-order volume {Level} (request {Seq})", level, s);
+                return Results.Ok(new { ok = true, ignored = true });
+            }
 
             // The route constraint accepts "NaN" and "Infinity"; NaN would poison the item volume.
             if (!double.IsFinite(level))
@@ -172,6 +189,12 @@ public sealed class RemoteControlServer
             _host = null;
             throw;
         }
+    }
+
+    private static IResult ToResult(RemotePlayOutcome outcome)
+    {
+        var (status, body) = RemoteResponses.ForPlay(outcome);
+        return Results.Json(body, statusCode: status);
     }
 
     /// <summary>

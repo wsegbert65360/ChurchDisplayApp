@@ -187,7 +187,7 @@
             display: flex;
             align-items: center;
             justify-content: center;
-            gap: 24px;
+            gap: 16px; /* five buttons must fit a 320px-wide phone */
             margin-bottom: 12px;
         }
 
@@ -373,10 +373,68 @@
             z-index: 1000;
             display: none;
         }
+
+        .toast.error {
+            background: rgba(185, 28, 28, 0.95);
+        }
+
+        /* Blank: same size as AMEN; dark while available, red and labelled while the screen is blanked. */
+        .btn-blank {
+            min-width: 52px;
+            height: 52px;
+            padding: 0 10px;
+            background: #334155;
+            color: white;
+            border: none;
+            border-radius: 26px;
+            font-size: 12px;
+            font-weight: 700;
+            letter-spacing: 0.5px;
+            cursor: pointer;
+            touch-action: manipulation;
+            transition: transform 0.1s, background 0.2s;
+        }
+
+        .btn-blank:active {
+            transform: scale(0.92);
+        }
+
+        .btn-blank.active {
+            background: #dc2626;
+            box-shadow: 0 0 0 3px rgba(220, 38, 38, 0.3);
+        }
+
+        /* Connection lost: a banner, and everything that may be out of date is dimmed. */
+        .conn-banner {
+            position: fixed;
+            top: 0;
+            left: 0;
+            right: 0;
+            z-index: 900;
+            background: #b91c1c;
+            color: white;
+            text-align: center;
+            font-size: 13px;
+            font-weight: 600;
+            padding: 8px 12px;
+            display: none;
+        }
+
+        body.offline .conn-banner {
+            display: block;
+        }
+
+        body.offline .player-info,
+        body.offline .progress-section,
+        body.offline .volume-display,
+        body.offline #playlist-container {
+            opacity: 0.4;
+        }
     </style>
 </head>
 
 <body>
+    <div id="conn-banner" class="conn-banner" role="alert">Connection lost. Reconnecting…</div>
     <header>
         <h1>Church Display Remote</h1>
     </header>
@@ -427,6 +485,8 @@
             <button class="btn-control" onclick="post('/api/stop')">
                 <i data-lucide="square"></i>
             </button>
+            <button id="blank-btn" class="btn-blank" type="button" aria-pressed="false"
+                aria-label="Blank the screen" onclick="post('/api/blank')">BLANK</button>
             <button class="btn-amen" onclick="post('/api/amen')">
                 AMEN
             </button>
@@ -451,6 +511,23 @@
         let playlistVersion = null;
         let playlistLoading = false;
 
+        // Volume is sent one request at a time, newest value wins, each numbered for this page load, so the
+        // computer can drop any request that arrives late. Status updates do not move the slider while the
+        // operator is adjusting or a volume change is still on its way.
+        const clientId = Math.random().toString(36).slice(2) + Date.now().toString(36);
+        let volumeSeq = 0;
+        let volumeInFlight = false;
+        let volumePending = null;
+        let volumeEditUntil = 0;
+        let volumeAckAt = 0;
+        let localVolume = null;
+
+        // Connection state: one status request at a time; after 3 failures in a row the page says it is offline.
+        let pollInFlight = false;
+        let failedPolls = 0;
+        let lastGoodStatusAt = 0;
+        let offline = false;
+
         // Initialize Lucide icons (guard against load failure)
         if (typeof lucide !== 'undefined') {
             lucide.createIcons();
@@ -458,34 +535,47 @@
             console.error('Lucide icons failed to load. Icons will not be rendered.');
         }
 
-        function showToast(msg) {
+        let toastTimer = null;
+        function showToast(msg, isError = false) {
             const toast = document.getElementById('toast');
             toast.textContent = msg;
+            toast.classList.toggle('error', isError);
             toast.style.display = 'block';
-            setTimeout(() => toast.style.display = 'none', 2000);
+            if (toastTimer) clearTimeout(toastTimer);
+            // Errors stay up long enough to read.
+            toastTimer = setTimeout(() => toast.style.display = 'none', isError ? 4500 : 2000);
         }
 
+        /** Sends a command. Returns true only when the computer confirms it; failures are shown with the reason. */
         async function post(url, options = {}) {
             const refresh = options.refresh !== false;
             const controller = new AbortController();
             const id = setTimeout(() => controller.abort(), 3000);
             try {
                 const res = await fetch(url, { method: 'POST', signal: controller.signal });
+                let body = null;
+                try { body = await res.json(); } catch (_) { }
+
                 if (res.status === 409) {
                     // The playlist changed on the PC since this list was loaded; never play a guessed item.
-                    showToast('Playlist changed — tap again');
+                    showToast('Playlist changed — tap again', true);
                     loadPlaylist();
-                    return;
+                    return false;
                 }
                 if (!res.ok) {
-                    showToast(res.status === 503 ? 'App is starting or closing' : 'Action failed');
-                    return;
+                    const message = body && body.message ? body.message
+                        : (res.status === 503 ? 'App is starting or closing' : 'Action failed');
+                    showToast(message, true);
+                    if (refresh) pollStatus(); // show the real state after a failed play
+                    return false;
                 }
                 if (refresh) {
                     pollStatus();
                 }
+                return true;
             } catch (e) {
-                showToast(e.name === 'AbortError' ? 'No response — check connection' : 'Action failed');
+                showToast(e.name === 'AbortError' ? 'No response — check connection' : 'Action failed', true);
+                return false;
             } finally {
                 clearTimeout(id);
             }
@@ -507,23 +597,49 @@
             }
         }
 
-        function setVolumeAbsolute(level01, options = {}) {
-            const clamped = clampVolume(level01);
-            post('/api/volume/' + clamped.toFixed(2), { refresh: options.refresh !== false });
+        function showVolume(vol01) {
             const display = document.getElementById('volume-display');
-            if (display) display.textContent = Math.round(clamped * 100) + '%';
+            if (display) display.textContent = Math.round(vol01 * 100) + '%';
             const slider = document.getElementById('volume-slider');
-            if (slider) slider.value = String(Math.round(clamped * 100));
-            updateMuteIcon(clamped);
+            if (slider && !isVolumeSliderActive) slider.value = String(Math.round(vol01 * 100));
+            updateMuteIcon(vol01);
+        }
+
+        /** The volume the operator is working from: their own latest choice, else the computer's. */
+        function baseVolume() {
+            if (localVolume !== null) return localVolume;
+            return clampVolume((currentStatus && typeof currentStatus.volume === 'number') ? currentStatus.volume : 0.5);
+        }
+
+        function setVolumeAbsolute(level01) {
+            const clamped = clampVolume(level01);
+            localVolume = clamped;
+            if (clamped > 0.001) lastNonZeroVolume = clamped;
+            volumeEditUntil = Date.now() + 1500;
+            showVolume(clamped);
+            volumePending = clamped; // replaces any value not sent yet: only the latest matters
+            sendVolume();
+        }
+
+        async function sendVolume() {
+            if (volumeInFlight || volumePending === null) return;
+            const level = volumePending;
+            volumePending = null;
+            volumeInFlight = true;
+            const seq = ++volumeSeq;
+            try {
+                await post('/api/volume/' + level.toFixed(2) + '?c=' + clientId + '&s=' + seq, { refresh: false });
+            } finally {
+                volumeInFlight = false;
+                volumeAckAt = Date.now();
+                volumeEditUntil = Date.now() + 1500;
+                if (volumePending !== null) sendVolume();
+            }
         }
 
         function volumeStep(direction) {
             if (direction !== 1 && direction !== -1) return;
-            const cur = clampVolume((currentStatus && typeof currentStatus.volume === 'number') ? currentStatus.volume : 0.5);
-            const next = clampVolume(cur + (direction * 0.02));
-            currentStatus = Object.assign({}, currentStatus || {}, { volume: next });
-            if (next > 0) lastNonZeroVolume = next;
-            setVolumeAbsolute(next, { refresh: false });
+            setVolumeAbsolute(baseVolume() + (direction * 0.02));
         }
 
         function attachRepeatPress(button, action) {
@@ -552,13 +668,48 @@
             button.addEventListener('pointerleave', stop);
         }
 
+        function secondsAgo(t) {
+            const s = Math.max(0, Math.round((Date.now() - t) / 1000));
+            return s < 60 ? s + ' s' : Math.round(s / 60) + ' min';
+        }
+
+        function markPollFailed() {
+            failedPolls++;
+            if (failedPolls >= 3) {
+                offline = true;
+                document.body.classList.add('offline');
+                const banner = document.getElementById('conn-banner');
+                if (banner) {
+                    banner.textContent = lastGoodStatusAt
+                        ? 'Connection lost. Showing what was true ' + secondsAgo(lastGoodStatusAt) + ' ago. Reconnecting…'
+                        : 'Cannot reach the computer. Reconnecting…';
+                }
+            }
+        }
+
+        function markPollOk() {
+            failedPolls = 0;
+            lastGoodStatusAt = Date.now();
+            if (offline) {
+                offline = false;
+                document.body.classList.remove('offline');
+                showToast('Reconnected');
+                loadPlaylist(); // the list may have changed while disconnected
+            }
+        }
+
         async function pollStatus() {
+            if (pollInFlight) return; // never pile requests up on a slow connection
+            pollInFlight = true;
+            const startedAt = Date.now();
             const controller = new AbortController();
             const timeoutId = setTimeout(() => controller.abort(), 3000);
             try {
-                const res = await fetch('/api/status', { signal: controller.signal });
+                const res = await fetch('/api/status', { signal: controller.signal, cache: 'no-store' });
+                if (!res.ok) throw new Error('HTTP ' + res.status);
                 const data = await res.json();
-                if (!data) return;
+                if (!data) throw new Error('Empty status');
+                markPollOk();
                 currentStatus = data;
 
                 // Reload the list as soon as the operator adds, removes, or reorders items on the PC.
@@ -566,22 +717,24 @@
                     loadPlaylist();
                 }
 
-                // 1. Update volume first (Priority)
-                const volDisplay = document.getElementById('volume-display');
-                if (volDisplay) {
-                    const volPercent = Math.round((data.volume || 0) * 100);
-                    volDisplay.textContent = volPercent + '%';
+                // 1. Volume. Skipped while the operator is adjusting or a change is still on its way, and for a
+                // status that was requested before the latest change was acknowledged (it would be out of date).
+                const editing = isVolumeSliderActive || volumeInFlight || volumePending !== null
+                    || Date.now() < volumeEditUntil || startedAt < volumeAckAt;
+                if (!editing) {
+                    const vol = clampVolume(data.volume || 0);
+                    localVolume = vol;
+                    if (vol > 0.001) lastNonZeroVolume = vol;
+                    showVolume(vol);
                 }
 
-                if ((data.volume || 0) > 0.001) {
-                    lastNonZeroVolume = data.volume;
+                // Blank button shows whether the congregation's screen is blanked right now.
+                const blankBtn = document.getElementById('blank-btn');
+                if (blankBtn) {
+                    blankBtn.classList.toggle('active', !!data.isBlanked);
+                    blankBtn.textContent = data.isBlanked ? 'BLANKED' : 'BLANK';
+                    blankBtn.setAttribute('aria-pressed', data.isBlanked ? 'true' : 'false');
                 }
-
-                const volSlider = document.getElementById('volume-slider');
-                if (volSlider && !isVolumeSliderActive) {
-                    volSlider.value = String(Math.round((data.volume || 0) * 100));
-                }
-                updateMuteIcon(data.volume || 0);
 
                 // 2. Update Player
                 const playerTitle = document.getElementById('player-title');
@@ -618,8 +771,10 @@
 
             } catch (e) {
                 if (e.name !== 'AbortError') console.error('Poll failed', e);
+                markPollFailed();
             } finally {
                 clearTimeout(timeoutId);
+                pollInFlight = false;
             }
         }
 
@@ -667,8 +822,9 @@
                     try { lucide.createIcons(); } catch(e) { console.warn('lucide.createIcons failed', e); }
                 }
             } catch (e) {
-                if (e.name !== 'AbortError') {
-                    container.innerHTML = '<div style="text-align:center; padding: 40px; color:var(--text-dim);">Connection failed</div>';
+                // Keep a list that was already loaded (dimmed by the offline banner); only an empty page says so.
+                if (playlistVersion === null) {
+                    container.innerHTML = '<div style="text-align:center; padding: 40px; color:var(--text-dim);">Cannot reach the computer. Retrying…</div>';
                 }
             } finally {
                 clearTimeout(timeoutId);
@@ -683,28 +839,25 @@
         const volumeMuteBtn = document.getElementById('volume-mute-btn');
 
         if (volumeSlider) {
+            // Dragging: values go out at most every 140 ms; the final value is sent on release ('change').
+            // Releasing only ends the drag: it no longer sends its own extra request.
             volumeSlider.addEventListener('pointerdown', () => { isVolumeSliderActive = true; });
-            volumeSlider.addEventListener('pointerup', () => {
-                isVolumeSliderActive = false;
-                const target = clampVolume(Number(volumeSlider.value) / 100);
-                setVolumeAbsolute(target, { refresh: true });
-            });
+            volumeSlider.addEventListener('pointerup', () => { isVolumeSliderActive = false; });
             volumeSlider.addEventListener('pointercancel', () => { isVolumeSliderActive = false; });
             volumeSlider.addEventListener('input', () => {
                 const target = clampVolume(Number(volumeSlider.value) / 100);
                 const volDisplay = document.getElementById('volume-display');
                 if (volDisplay) volDisplay.textContent = Math.round(target * 100) + '%';
                 updateMuteIcon(target);
-                if (target > 0) lastNonZeroVolume = target;
+                volumeEditUntil = Date.now() + 1500;
 
                 if (volumeCommitTimer) clearTimeout(volumeCommitTimer);
-                volumeCommitTimer = setTimeout(() => {
-                    setVolumeAbsolute(target, { refresh: false });
-                }, 140);
+                volumeCommitTimer = setTimeout(() => setVolumeAbsolute(target), 140);
             });
             volumeSlider.addEventListener('change', () => {
-                const target = clampVolume(Number(volumeSlider.value) / 100);
-                setVolumeAbsolute(target, { refresh: true });
+                if (volumeCommitTimer) clearTimeout(volumeCommitTimer); // the final value supersedes it
+                volumeCommitTimer = null;
+                setVolumeAbsolute(clampVolume(Number(volumeSlider.value) / 100));
             });
         }
 
@@ -713,18 +866,25 @@
 
         if (volumeMuteBtn) {
             volumeMuteBtn.addEventListener('click', () => {
-                const currentVolume = clampVolume((currentStatus && typeof currentStatus.volume === 'number') ? currentStatus.volume : 0.5);
+                // Works from what the operator last chose, so a quick mute then restore is not undone by a
+                // status update that has not caught up yet.
+                const currentVolume = baseVolume();
                 if (currentVolume <= 0.001) {
                     const restore = lastNonZeroVolume > 0.001 ? lastNonZeroVolume : 0.5;
-                    setVolumeAbsolute(restore, { refresh: true });
+                    setVolumeAbsolute(restore);
                     showToast('Volume restored');
                 } else {
                     lastNonZeroVolume = currentVolume;
-                    setVolumeAbsolute(0, { refresh: true });
+                    setVolumeAbsolute(0);
                     showToast('Muted');
                 }
             });
         }
+
+        // A phone that was locked or switched apps checks again at once instead of showing old state.
+        document.addEventListener('visibilitychange', () => {
+            if (document.visibilityState === 'visible') pollStatus();
+        });
 
         loadPlaylist();
         pollStatus();

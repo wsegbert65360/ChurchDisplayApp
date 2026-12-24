@@ -1,4 +1,8 @@
+using System.Runtime.CompilerServices;
 using System.Windows;
+
+// Lets the tests replace the clock and the file check in Services.FileProbe.
+[assembly: InternalsVisibleTo("ChurchDisplayApp.Tests")]
 
 [assembly:ThemeInfo(
     ResourceDictionaryLocation.None,            //where theme specific resource dictionaries are located

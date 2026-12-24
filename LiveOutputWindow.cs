@@ -28,7 +28,8 @@ public class LiveOutputWindow : Window, IDisposable
     private readonly DispatcherTimer _timer;
     private bool _isPlaying = false;
     private string? _currentMediaPath;
-    private int _targetVolume = 100; // Stored volume to apply when VLC starts playing
+    // Intended volume plus blank/pause requests, re-applied whenever VLC (re)starts playback.
+    private readonly Services.OutputHoldState _hold = new();
     private Media? _currentMedia; // Track current media for proper disposal
     private readonly string[] _snapshotTempPaths;
     private int _snapshotSlot;
@@ -37,6 +38,15 @@ public class LiveOutputWindow : Window, IDisposable
     // Which video playback VLC events belong to. See PlaybackSessionGate for why a version check is not enough.
     private readonly Services.PlaybackSessionGate _vlcSessions = new();
     public bool IsDisposed { get; private set; }
+
+    /// <summary>False when the VLC media player could not be created; audio and video cannot play.</summary>
+    public bool IsPlayerAvailable => _mediaPlayer != null && _mediaPlayer.NativeReference != IntPtr.Zero;
+
+    /// <summary>Why the VLC media player could not be created, or null when it was.</summary>
+    public string? PlayerInitError { get; }
+
+    /// <summary>True while the output is blanked (picture hidden and sound silenced).</summary>
+    public bool IsBlanked => _hold.IsBlanked;
 
     /// <summary>
     /// True when an image or video is visible in the output; false when it is black (blanked, stopped, or still
@@ -227,6 +237,7 @@ public class LiveOutputWindow : Window, IDisposable
         {
             Serilog.Log.Error(ex, "Failed to initialize MediaPlayer.");
             _mediaPlayer = null;
+            PlayerInitError = ex.Message;
         }
 
         // Create VideoView for media playback
@@ -376,27 +387,36 @@ public class LiveOutputWindow : Window, IDisposable
             return;
 
         // VLC sometimes resets the volume as playback starts; apply it again shortly after, but only while this
-        // is still the same playback, so a late update can never change the next item's volume.
+        // is still the same playback, so a late update can never change the next item's volume. Media that was
+        // blanked or paused while still opening only starts now, so it is silenced and paused again here.
+        // Runs off the VLC thread: calling back into VLC from its own event can deadlock.
         Task.Run(async () =>
         {
             try
             {
-                ApplyTargetVolumeIfCurrent(session);
+                ApplyPlaybackStateIfCurrent(session);
                 await Task.Delay(150);
-                ApplyTargetVolumeIfCurrent(session);
+                ApplyPlaybackStateIfCurrent(session);
             }
             catch (ObjectDisposedException) { }
             catch (Exception ex) { Serilog.Log.Debug(ex, "Delayed volume set failed"); }
         });
     }
 
-    private void ApplyTargetVolumeIfCurrent(Services.PlaybackSessionGate.Session session)
+    private void ApplyPlaybackStateIfCurrent(Services.PlaybackSessionGate.Session session)
     {
         lock (_playerLock)
         {
-            if (!IsDisposed && _vlcSessions.IsCurrent(session)
-                && _mediaPlayer != null && _mediaPlayer.NativeReference != IntPtr.Zero)
-                _mediaPlayer.Volume = _targetVolume;
+            if (IsDisposed || !_vlcSessions.IsCurrent(session)
+                || _mediaPlayer == null || _mediaPlayer.NativeReference == IntPtr.Zero)
+                return;
+
+            _mediaPlayer.Volume = _hold.EffectiveVolume;
+            if (_hold.ShouldHoldPaused)
+            {
+                _mediaPlayer.SetPause(true);
+                Serilog.Log.Debug("Re-paused media that started after Blank/Pause ({Session})", session);
+            }
         }
     }
 
@@ -448,10 +468,11 @@ public class LiveOutputWindow : Window, IDisposable
     {
         _isPlaying = false;
         _timer.Stop();
+        _hold.Release(); // new media is intentional playback: lift any blank or pause
 
         // Failures detectable right now are returned, not raised as MediaError: raising the event
         // synchronously would reach the ViewModel before it has marked the item as playing.
-        if (string.IsNullOrWhiteSpace(filePath) || !MediaConstants.IsSupported(filePath) || !File.Exists(filePath))
+        if (string.IsNullOrWhiteSpace(filePath) || !MediaConstants.IsSupported(filePath) || !Services.FileProbe.Exists(filePath))
         {
             Stop();
             return false;
@@ -561,8 +582,9 @@ public class LiveOutputWindow : Window, IDisposable
     {
         if (_libVLC == null || _mediaPlayer == null || _mediaPlayer.NativeReference == IntPtr.Zero)
         {
+            // No dialog here: this can be reached from the phone remote, and a modal box would block the operator.
+            // The caller reports the failure (see MainViewModel.PlaybackFailed).
             Serilog.Log.Error("Video playback is unavailable because the VLC media player failed to initialize.");
-            MessageBox.Show("Video playback is unavailable because LibVLC failed to initialize. Please ensure VLC and its dependencies are correctly installed.", "Error", MessageBoxButton.OK, MessageBoxImage.Error);
             return false;
         }
 
@@ -576,13 +598,16 @@ public class LiveOutputWindow : Window, IDisposable
         _vlcSessions.End();
         try { _mediaPlayer.Stop(); } catch (Exception ex) { Serilog.Log.Debug(ex, "Stopping previous media failed"); }
         _currentMedia?.Dispose();
-        _currentMedia = new Media(_libVLC, videoPath, FromType.FromPath);
+        _currentMedia = null;
 
         // The old media has fully stopped (Stop is synchronous), so events from here on belong to the new one.
         var session = _vlcSessions.Begin();
         bool started;
         try
         {
+            _currentMedia = new Media(_libVLC, videoPath, FromType.FromPath);
+            // Restores sound after a blank; re-applied when VLC reports Playing.
+            _mediaPlayer.Volume = _hold.EffectiveVolume;
             started = _mediaPlayer.Play(_currentMedia);
         }
         catch (Exception ex)
@@ -604,14 +629,20 @@ public class LiveOutputWindow : Window, IDisposable
         return true;
     }
 
+    /// <summary>
+    /// Pauses playback. Safe to repeat: it never resumes (VLC's own Pause() toggles). Media that is still
+    /// opening is paused as soon as VLC reports that it has started. Only <see cref="Play"/> resumes.
+    /// </summary>
     public void Pause()
     {
-        // Check _mediaPlayer for null before accessing properties
+        _hold.RequestPause();
+        _isPlaying = false;
+
         var mp = _mediaPlayer;
-        if (mp != null && mp.NativeReference != IntPtr.Zero && mp.CanPause)
+        if (mp != null && mp.NativeReference != IntPtr.Zero)
         {
-            mp.Pause();
-            _isPlaying = false;
+            try { mp.SetPause(true); }
+            catch (Exception ex) { Serilog.Log.Debug(ex, "Pause request failed"); }
         }
     }
 
@@ -621,13 +652,19 @@ public class LiveOutputWindow : Window, IDisposable
         var mp = _mediaPlayer;
         if (mp != null && mp.NativeReference != IntPtr.Zero)
         {
+            _hold.Release(); // before Play: the Playing event must not pause it again
+
             // Resuming after a pause or blank continues the same session; after an end it needs a new one.
             if (_vlcSessions.Current == null)
                 _vlcSessions.Begin();
 
+            mp.Volume = _hold.EffectiveVolume; // sound was silenced by Blank
             if (!mp.Play())
             {
                 Serilog.Log.Warning("VLC refused to resume {Path}", _currentMediaPath);
+                // Clear the screen and end the session so the projector matches the operator UI,
+                // which treats a failed resume as stopped. Stop() also ends any session begun above.
+                Stop();
                 return false;
             }
 
@@ -648,6 +685,7 @@ public class LiveOutputWindow : Window, IDisposable
         // Capture reference to avoid race conditions
         var mp = _mediaPlayer;
         _vlcSessions.End(); // events raised while stopping must not reach the ViewModel later
+        _hold.Release();
         if (mp != null && mp.NativeReference != IntPtr.Zero)
         {
             mp.Stop();
@@ -665,16 +703,25 @@ public class LiveOutputWindow : Window, IDisposable
     }
 
     /// <summary>
-    /// Blanks the display by hiding all content elements and pausing media if playing.
+    /// Blanks the display: hides all content and silences and pauses media. The blank is recorded first, so
+    /// media that is still opening or buffering (which VLC cannot pause yet) is silenced and paused the moment
+    /// it starts. The intended volume is kept and restored by intentional playback.
     /// </summary>
     public void Blank()
     {
-        if (_mediaPlayer != null && _mediaPlayer.NativeReference != IntPtr.Zero
-            && _mediaPlayer.CanPause && _mediaPlayer.IsPlaying)
+        _hold.Blank();
+
+        var mp = _mediaPlayer;
+        if (mp != null && mp.NativeReference != IntPtr.Zero)
         {
-            _mediaPlayer.Pause();
+            try
+            {
+                mp.Volume = 0;
+                mp.SetPause(true); // explicit, so blanking an already paused item never resumes it
+            }
+            catch (Exception ex) { Serilog.Log.Debug(ex, "Blank could not silence media"); }
         }
-        
+
         _isPlaying = false;
         _mediaVersion++;
         _timer.Stop();
@@ -741,6 +788,7 @@ public class LiveOutputWindow : Window, IDisposable
             if (_imageDisplay.Source == null)
                 return ShowMedia(_currentMediaPath);
 
+            _hold.Release();
             RestoreVisibility();
             _isPlaying = false;
             return true;
@@ -779,10 +827,11 @@ public class LiveOutputWindow : Window, IDisposable
 
     public void SetVolume(double volume)
     {
-        _targetVolume = (int)(Math.Clamp(volume, 0.0, 1.0) * 100);
+        // Recorded even while blanked; the player stays silent until intentional playback.
+        _hold.SetTargetVolume((int)(Math.Clamp(volume, 0.0, 1.0) * 100));
         if (_mediaPlayer != null && _mediaPlayer.NativeReference != IntPtr.Zero)
         {
-            _mediaPlayer.Volume = _targetVolume;
+            _mediaPlayer.Volume = _hold.EffectiveVolume;
         }
     }
 

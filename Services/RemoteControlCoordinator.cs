@@ -69,11 +69,72 @@ public sealed class RemoteControlCoordinator
     }
 
     /// <summary>Builds the address phones should open, preferring this PC's LAN IPv4 address.</summary>
-    public static string GetRemoteUrl(int port)
+    /// <param name="preferredHost">An address the operator chose; used only while it is still on this PC.</param>
+    public static string GetRemoteUrl(int port, string? preferredHost = null)
     {
-        var portSuffix = port == 80 ? string.Empty : $":{port}";
-        var host = GetLocalIPv4Address() ?? Environment.MachineName;
-        return $"http://{host}{portSuffix}/";
+        var ranked = GetCandidateAddresses();
+        var host = preferredHost != null && ranked.Any(a => a.Address == preferredHost)
+            ? preferredHost
+            : ranked.FirstOrDefault()?.Address ?? Environment.MachineName;
+        return BuildUrl(host, port);
+    }
+
+    public static string BuildUrl(string host, int port) =>
+        $"http://{host}{(port == 80 ? string.Empty : $":{port}")}/";
+
+    /// <summary>This PC's IPv4 addresses, best first (physical Ethernet/Wi-Fi with a router before virtual ones).</summary>
+    public static IReadOnlyList<AdapterAddress> GetCandidateAddresses()
+    {
+        var found = new List<AdapterAddress>();
+        try
+        {
+            foreach (var ni in NetworkInterface.GetAllNetworkInterfaces())
+            {
+                if (ni.OperationalStatus != OperationalStatus.Up) continue;
+                if (ni.NetworkInterfaceType == NetworkInterfaceType.Loopback) continue;
+
+                var props = ni.GetIPProperties();
+                var hasGateway = props.GatewayAddresses.Any(g =>
+                    g.Address.AddressFamily == AddressFamily.InterNetwork && !g.Address.Equals(IPAddress.Any));
+
+                foreach (var ua in props.UnicastAddresses)
+                {
+                    if (ua.Address.AddressFamily != AddressFamily.InterNetwork) continue;
+                    if (IPAddress.IsLoopback(ua.Address)) continue;
+                    found.Add(new AdapterAddress(ua.Address.ToString(), ni.Name, ni.Description,
+                        ni.NetworkInterfaceType, hasGateway));
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            Log.Warning(ex, "Failed to enumerate local IP addresses");
+        }
+
+        var ranked = NetworkAddressRanker.Rank(found);
+        Log.Information("Remote address candidates: {Candidates}",
+            string.Join("; ", ranked.Select(a => $"{a.Address} ({a.AdapterName}, score {NetworkAddressRanker.Score(a)})")));
+        return ranked;
+    }
+
+    /// <summary>
+    /// Checks that this PC can reach its own remote at <paramref name="url"/> (server listening, address
+    /// valid). It cannot prove a phone can reach it - Wi-Fi isolation can still block that - but it catches
+    /// a wrong address or a server that is not answering.
+    /// </summary>
+    public static async Task<bool> SelfCheckAsync(string url)
+    {
+        try
+        {
+            using var http = new System.Net.Http.HttpClient { Timeout = TimeSpan.FromSeconds(3) };
+            using var response = await http.GetAsync(url + "api/status");
+            return response.IsSuccessStatusCode;
+        }
+        catch (Exception ex)
+        {
+            Log.Warning(ex, "Remote self-check of {Url} failed", url);
+            return false;
+        }
     }
 
     /// <summary>Renders <paramref name="text"/> as a frozen QR code image, or null on failure.</summary>
@@ -101,35 +162,6 @@ public sealed class RemoteControlCoordinator
             Log.Warning(ex, "Failed to generate QR code");
             return null;
         }
-    }
-
-    private static string? GetLocalIPv4Address()
-    {
-        try
-        {
-            foreach (var ni in NetworkInterface.GetAllNetworkInterfaces())
-            {
-                if (ni.OperationalStatus != OperationalStatus.Up) continue;
-                if (ni.NetworkInterfaceType == NetworkInterfaceType.Loopback) continue;
-
-                foreach (var ua in ni.GetIPProperties().UnicastAddresses)
-                {
-                    if (ua.Address.AddressFamily != AddressFamily.InterNetwork) continue;
-                    if (IPAddress.IsLoopback(ua.Address)) continue;
-
-                    var address = ua.Address.ToString();
-                    if (address.StartsWith("169.254.", StringComparison.Ordinal)) continue; // link-local
-
-                    return address;
-                }
-            }
-        }
-        catch (Exception ex)
-        {
-            Log.Warning(ex, "Failed to enumerate local IP addresses");
-        }
-
-        return null;
     }
 
     /// <summary>

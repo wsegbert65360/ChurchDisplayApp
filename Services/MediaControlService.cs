@@ -39,7 +39,7 @@ public class MediaControlService
         if (string.IsNullOrWhiteSpace(filePath))
             throw new ArgumentException("File path cannot be empty", nameof(filePath));
 
-        if (!File.Exists(filePath))
+        if (!FileProbe.Exists(filePath))
             throw new FileNotFoundException("Media file not found", filePath);
 
         var volume = Math.Clamp(itemVolume ?? _settings.DefaultServiceVolume, 0.0, 1.0);
@@ -122,6 +122,9 @@ public class MediaControlService
     {
         return _liveWindow?.GetProgress();
     }
+
+    /// <summary>False when the video/audio player could not be created (images can still be shown).</summary>
+    public bool IsPlayerAvailable => _liveWindow.IsPlayerAvailable;
 
     /// <summary>
     /// Checks if media is currently playing.

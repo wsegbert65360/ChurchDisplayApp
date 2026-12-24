@@ -1,55 +1,14 @@
 @echo off
-setlocal enabledelayedexpansion
+setlocal
 
-echo ===================================================
-echo Church Display App - FULL BUILD ^& SYNC
-echo ===================================================
+REM Build the installer and copy it to the sync folder (%FCC_SYNC_DIR%, else D:\FCC Sync Folder).
+REM Every step is verified; any failure stops with a non-zero exit code and no success message.
+REM See scripts\release-sync.ps1 for the checks and exit codes.
 
-REM 1. Clean and Publish
-echo Publishing ChurchDisplayApp...
-dotnet publish ChurchDisplayApp.csproj -c Release --self-contained true --runtime win-x64 -p:PublishSingleFile=false -p:PublishReadyToRun=true -p:DebugType=none -p:DebugSymbols=false -o bin\Publish\win-x64
-if !errorLevel! neq 0 (
-    echo [ERROR] Publish failed.
-    exit /b 1
-)
-
-REM 2. Build Installer
-set "ISCC=C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
-if exist "!ISCC!" (
-    echo Creating Windows Installer...
-    "!ISCC!" ChurchDisplayApp.iss
-    if !errorLevel! neq 0 (
-        echo [ERROR] Installer creation failed.
-        exit /b 1
-    )
-) else (
-    echo [WARNING] Inno Setup 6 not found. Skipping installer build.
-)
-
-REM 3. Sync to D:\FCC Sync Folder
-set "SYNC_DIR=%FCC_SYNC_DIR%"
-if not defined SYNC_DIR set "SYNC_DIR=D:\FCC Sync Folder"
-if exist "!SYNC_DIR!" (
-    echo Syncing to !SYNC_DIR!...
-    
-    REM Find the latest setup file in bin\Installer
-    set "LATEST_SETUP="
-    for /f "delims=" %%F in ('dir /b /o-d "bin\Installer\ChurchDisplayApp-*-Setup.exe" 2^>nul') do (
-        if not defined LATEST_SETUP set "LATEST_SETUP=%%F"
-    )
-    
-    if defined LATEST_SETUP (
-        echo Copying Latest Installer: !LATEST_SETUP!...
-        copy /Y "bin\Installer\!LATEST_SETUP!" "!SYNC_DIR!\ChurchDisplayApp-Setup.exe"
-    ) else (
-        echo [ERROR] No installer found in bin\Installer\
-    )
-    
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%~dp0scripts\release-sync.ps1" %*
+set "RESULT=%ERRORLEVEL%"
+if not "%RESULT%"=="0" (
     echo.
-    echo Sync Complete Successfully!
-) else (
-    echo [ERROR] Sync directory !SYNC_DIR! not found.
+    echo [ERROR] Build and sync FAILED ^(exit code %RESULT%^). Nothing was synced as a new release.
 )
-
-echo.
-echo Process Complete.
+exit /b %RESULT%
